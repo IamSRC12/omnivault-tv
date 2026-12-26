@@ -33,12 +33,13 @@ Most TV file managers bury basic actions behind mouse-only dialogs, ads, cloud t
 | Tab | What it does |
 |---|---|
 | **Home** | Classic Bento resume hero, internal/USB storage cards, quick tiles, and alternate Commander / Transfer layouts. |
-| **Files** | Single- or dual-pane Commander with multi-select, tree expansion, internal/USB/LAN/cloud mounts, ZIP creation/extraction, checksums, and PIN-locked AES-256-GCM **Vault**. |
-| **Media** | Unified video & audio library with full-screen OSD video player, Web Audio processing, persistent music bar, and seek/skip shortcuts. |
-| **Transfer** | Local LAN transfer views with real scannable QR codes (`qrcode`) and quick device pairing flows. |
-| **Downloader** | Shortcode launcher, URL bar, multi-segment download queue, link sniffer, and D-Pad browser with cursor mode. |
-| **Apps** | Installed app manager, APK inspector, sideload installer flow, and batch uninstall confirmation. |
-| **Settings** | 8 theme presets (Obsidian, AMOLED, Slate, Espresso, Nord, Dynamic, Light, Paper), 3 surface modes, offline gradients/custom wallpapers, contrast guard, RTL, units, PIN lock, and remote skin toggle (Fire TV / Mi TV). |
+| **Files** | Single- or dual-pane Commander with multi-select, tree expansion, internal/USB/LAN mounts, live **WebDAV / Nextcloud / ownCloud** & BYO-OAuth **Google Drive / OneDrive / Dropbox** drives (`Live` vs `Demo` badges), ZIP creation/extraction, checksums, and PIN-locked AES-256-GCM **Vault**. |
+| **Media** | Unified video & audio library with full-screen OSD video player, **VLC-for-Android-TV Audio & Subtitle track dialogs** (radio selection, `±50ms` delay, `.srt/.vtt/.ass/.sub` file picker, live size/color), Web Audio processing, persistent music bar, and seek/skip shortcuts. |
+| **Storage Manager** | Defaults to **Largest Items** (strictly descending files, folders, and installed apps on internal storage) with filter pills, proportional size bars, per-item Delete/Uninstall/Disable/Inspect modals, Disk Map, and Clean-up Buckets. |
+| **Transfer** | **Real LAN Web Connect HTTP server** inside the APK (`0.0.0.0:8080`, real IPv4 detection, PIN-protected mobile upload page, idle auto-stop), live cloud mounts, scannable QR codes (`qrcode`), and laptop preview dropzone. |
+| **Downloader** | Shortcode launcher, real direct-URL `fetch()` check, multi-segment download queue, link sniffer, and **real in-app Android TV WebView browser** (`BrowserActivity`: D-Pad virtual cursor, host-based ad-blocker, automatic `DownloadListener` handoff). |
+| **Apps** | Installed app manager, APK inspector, sideload installer flow, native `ACTION_DELETE` uninstall trigger, and batch uninstall confirmation. |
+| **Settings** | 8 theme presets (Obsidian, AMOLED, Slate, Espresso, Nord, Dynamic, Light, Paper), 3 surface modes, offline gradients/custom wallpapers, contrast guard, RTL, units, PIN lock, and remote skin toggle (Fire TV / Mi TV, laptop web only — `RemoteHud` is 100% removed in the TV APK via `VITE_APK=1`). |
 
 Built-in viewers inside **Files**: **PDF reader** (`pdfjs-dist` with inline worker), **SQLite inspector** (`sql.js` WebAssembly), **Hex viewer** with offset jump & ASCII/hex search, and media previewer.
 
@@ -93,12 +94,14 @@ flowchart LR
 │   │   └── engine.ts           # Playback controller & AudioContext lifecycle
 │   ├── lib/
 │   │   ├── dpad.ts             # Spatial focus engine + 450ms Enter hold state machine
-│   │   ├── vfs.ts              # VFS tree & ZIP archive ingestion
+│   │   ├── cloud.ts            # Real WebDAV PROPFIND + BYO OAuth Drive/OneDrive/Dropbox client
+│   │   ├── vfs.ts              # VFS tree, cloud mounts & ZIP archive ingestion
 │   │   ├── store.ts            # Lightweight useSyncExternalStore state primitive
 │   │   ├── theme.ts            # 8 presets, surface tiers, wallpapers, contrast guard
 │   │   └── util.ts             # Formatting & MD5 / SHA-1 / SHA-256 hashing
 │   └── tabs/                   # Home, Files, Media, Transfer, Downloader, Apps, Settings
-├── android/                    # Native Android TV / Fire TV Leanback WebView wrapper (`build-apk.ps1` + Gradle)
+├── android/                    # Native Android TV / Fire TV wrapper (MainActivity, BrowserActivity, WebConnectServer)
+├── .env.example                # Optional BYO OAuth Client IDs & VITE_APK flag (zero secrets)
 ├── assets/banner.svg           # Vector hero banner
 ├── start.bat                   # One-click Windows offline launcher
 └── .github/workflows/ci.yml    # Type-check & single-file build CI
@@ -140,7 +143,7 @@ Zero mock parsers or remote APIs — all heavy lifting happens locally in TypeSc
 
 ### Option 1 — Download the Release (`OmniVault-TV.apk` & `start.bat`)
 
-Grab the latest pre-built assets from **[Releases → `v1.0.0`](https://github.com/IamSRC12/omnivault-tv/releases/tag/v1.0.0)**.
+Grab the latest pre-built assets from **[Releases → `v2.0.0`](https://github.com/IamSRC12/omnivault-tv/releases/tag/v2.0.0)**.
 
 #### Sideload onto Fire TV / Android TV via ADB
 
@@ -149,7 +152,18 @@ adb connect <YOUR_TV_IP>:5555
 adb install -r OmniVault-TV.apk
 ```
 
-Launch **OmniVault** from your TV app drawer (declared with both `LEANBACK_LAUNCHER` and `LAUNCHER` intents; `touchscreen` and `leanback` are marked optional so it installs cleanly on Fire TV Stick, Android TV, phones, and emulators).
+Launch **OmniVault** from your TV app drawer (declared with both `LEANBACK_LAUNCHER` and `LAUNCHER` intents; `touchscreen`, `wifi`, and `leanback` are marked optional so it installs cleanly on Fire TV Stick, Android TV, Ethernet-only boxes, phones, and emulators).
+
+#### Optional Cloud OAuth Setup
+
+**WebDAV / Nextcloud / ownCloud** works out of the box with zero configuration. For **Google Drive / OneDrive / Dropbox**, supply your own OAuth Client ID either in-app via *Transfer → Cloud* or by copying `.env.example` to `.env` before building (`VITE_GOOGLE_CLIENT_ID`, `VITE_ONEDRIVE_CLIENT_ID`, `VITE_DROPBOX_CLIENT_ID`). No secrets are ever bundled or hardcoded.
+
+#### Build the TV APK (Remote-Free)
+
+```powershell
+$env:VITE_APK="1"; npm run build; Remove-Item Env:VITE_APK
+.\android\build-apk.ps1
+```
 
 #### Run locally on Windows
 

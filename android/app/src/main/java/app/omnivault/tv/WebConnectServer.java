@@ -1,0 +1,851 @@
+package app.omnivault.tv;
+
+import android.content.Context;
+import android.os.Environment;
+import android.util.Log;
+
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.Inet4Address;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
+import java.net.NetworkInterface;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.util.Collections;
+import java.util.Enumeration;
+import java.util.HashMap;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+
+/**
+ * Lightweight pure-Java LAN HTTP server for OmniVault Web Connect and loopback OAuth.
+ * Zero external dependencies; compatible with Android TV / Fire TV (API 21–35).
+ */
+public class WebConnectServer {
+
+    private static final String TAG = "OmniVaultWebConnect";
+    private static final int DEFAULT_PORT = 8080;
+    private static final int MAX_HEADER_BYTES = 64 * 1024;
+    private static final long MAX_UPLOAD_BYTES = 512L * 1024L * 1024L;
+    private static final int IO_BUFFER_SIZE = 16 * 1024;
+
+    public interface Callback {
+        void onFileUploaded(String filename, long size, String absolutePath);
+        void onOAuthCallback(String provider, String accessToken, String code);
+        void onServerStopped(String reason);
+    }
+
+    private final Context appContext;
+    private final Callback callback;
+    private final AtomicBoolean running = new AtomicBoolean(false);
+    private final AtomicLong lastActivityMs = new AtomicLong(0L);
+
+    private ServerSocket serverSocket;
+    private Thread acceptThread;
+    private ExecutorService clientPool;
+    private ScheduledExecutorService idleScheduler;
+
+    private volatile String activePin = "";
+    private volatile int activePort = DEFAULT_PORT;
+    private volatile long idleTimeoutMs = 0L;
+
+    public WebConnectServer(Context context, Callback callback) {
+        this.appContext = context.getApplicationContext();
+        this.callback = callback;
+    }
+
+    public synchronized String start(String pin, int port, int idleSec) {
+        stopInternal("restart", false);
+
+        int resolvedPort = (port >= 1024 && port <= 65535) ? port : DEFAULT_PORT;
+        this.activePin = pin != null ? pin.trim() : "";
+        this.activePort = resolvedPort;
+        this.idleTimeoutMs = idleSec > 0 ? idleSec * 1000L : 0L;
+
+        try {
+            ServerSocket ss = new ServerSocket();
+            ss.setReuseAddress(true);
+            ss.bind(new InetSocketAddress("0.0.0.0", resolvedPort));
+            this.serverSocket = ss;
+            this.running.set(true);
+            this.lastActivityMs.set(System.currentTimeMillis());
+
+            this.clientPool = Executors.newCachedThreadPool();
+            this.acceptThread = new Thread(this::acceptLoop, "ov-webconnect-accept");
+            this.acceptThread.setDaemon(true);
+            this.acceptThread.start();
+
+            if (this.idleTimeoutMs > 0L) {
+                this.idleScheduler = Executors.newSingleThreadScheduledExecutor();
+                this.idleScheduler.scheduleAtFixedRate(() -> {
+                    if (!running.get()) return;
+                    long elapsed = System.currentTimeMillis() - lastActivityMs.get();
+                    if (elapsed >= idleTimeoutMs) {
+                        Log.i(TAG, "Idle timeout reached; stopping Web Connect server");
+                        stopInternal("idle", true);
+                    }
+                }, 5, 5, TimeUnit.SECONDS);
+            }
+
+            String ip = detectLocalIpAddress();
+            String url = "http://" + ip + ":" + resolvedPort;
+            Log.i(TAG, "Started Web Connect server at " + url);
+            return url;
+        } catch (IOException e) {
+            Log.e(TAG, "Failed to start Web Connect server on port " + resolvedPort, e);
+            stopInternal("error", false);
+            return "";
+        }
+    }
+
+    public synchronized void stop() {
+        stopInternal("manual", true);
+    }
+
+    private synchronized void stopInternal(String reason, boolean notify) {
+        boolean wasRunning = running.getAndSet(false);
+        if (idleScheduler != null) {
+            idleScheduler.shutdownNow();
+            idleScheduler = null;
+        }
+        if (serverSocket != null) {
+            try {
+                serverSocket.close();
+            } catch (IOException ignored) {
+            }
+            serverSocket = null;
+        }
+        if (clientPool != null) {
+            clientPool.shutdownNow();
+            clientPool = null;
+        }
+        if (acceptThread != null) {
+            acceptThread.interrupt();
+            acceptThread = null;
+        }
+        if (wasRunning && notify && callback != null) {
+            callback.onServerStopped(reason);
+        }
+    }
+
+    public boolean isRunning() {
+        return running.get();
+    }
+
+    public int getPort() {
+        return activePort;
+    }
+
+    public File getDownloadDir() {
+        File ext = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+        File dir = ext != null ? ext : new File(appContext.getFilesDir(), "downloads");
+        if (!dir.exists()) {
+            //noinspection ResultOfMethodCallIgnored
+            dir.mkdirs();
+        }
+        return dir;
+    }
+
+    private void acceptLoop() {
+        while (running.get()) {
+            try {
+                ServerSocket ss = this.serverSocket;
+                if (ss == null || ss.isClosed()) break;
+                final Socket socket = ss.accept();
+                socket.setSoTimeout(30000);
+                ExecutorService pool = this.clientPool;
+                if (pool != null && !pool.isShutdown()) {
+                    pool.execute(() -> handleClient(socket));
+                } else {
+                    socket.close();
+                }
+            } catch (IOException e) {
+                if (running.get()) {
+                    Log.w(TAG, "Accept error: " + e.getMessage());
+                }
+            }
+        }
+    }
+
+    private void handleClient(Socket socket) {
+        try (Socket s = socket;
+             BufferedInputStream in = new BufferedInputStream(s.getInputStream(), IO_BUFFER_SIZE);
+             BufferedOutputStream out = new BufferedOutputStream(s.getOutputStream(), IO_BUFFER_SIZE)) {
+
+            byte[] headerBytes = readHeaderBytes(in);
+            if (headerBytes == null || headerBytes.length == 0) {
+                return;
+            }
+            String headerText = new String(headerBytes, StandardCharsets.ISO_8859_1);
+            String[] lines = headerText.split("\r\n");
+            if (lines.length == 0) return;
+
+            String[] reqParts = lines[0].split(" ");
+            if (reqParts.length < 2) {
+                sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Malformed request\"}");
+                return;
+            }
+
+            String method = reqParts[0].trim().toUpperCase(Locale.US);
+            String rawTarget = reqParts[1].trim();
+            String path = rawTarget;
+            String query = "";
+            int qIdx = rawTarget.indexOf('?');
+            if (qIdx >= 0) {
+                path = rawTarget.substring(0, qIdx);
+                query = rawTarget.substring(qIdx + 1);
+            }
+
+            Map<String, String> headers = new HashMap<>();
+            for (int i = 1; i < lines.length; i++) {
+                int colon = lines[i].indexOf(':');
+                if (colon > 0) {
+                    String k = lines[i].substring(0, colon).trim().toLowerCase(Locale.US);
+                    String v = lines[i].substring(colon + 1).trim();
+                    headers.put(k, v);
+                }
+            }
+            Map<String, String> queryParams = parseQuery(query);
+
+            if ("OPTIONS".equals(method)) {
+                sendResponse(out, 204, "No Content", "text/plain; charset=utf-8", new byte[0]);
+                return;
+            }
+
+            if ("GET".equals(method) && ("/".equals(path) || "/index.html".equals(path))) {
+                touchActivity();
+                String html = buildUploadPageHtml(detectLocalIpAddress(), activePort);
+                sendResponse(out, 200, "OK", "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+
+            if ("GET".equals(method) && "/status".equals(path)) {
+                JSONObject json = new JSONObject();
+                json.put("ok", true);
+                json.put("device", "OmniVault TV");
+                json.put("ip", detectLocalIpAddress());
+                json.put("port", activePort);
+                json.put("pinRequired", !activePin.isEmpty());
+                sendJson(out, 200, "OK", json.toString());
+                return;
+            }
+
+            if ("POST".equals(method) && "/upload".equals(path)) {
+                handleUpload(in, out, headers, queryParams);
+                return;
+            }
+
+            if ("GET".equals(method) && "/oauth-callback".equals(path)) {
+                touchActivity();
+                String html = buildOAuthCallbackHtml();
+                sendResponse(out, 200, "OK", "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+
+            if ("POST".equals(method) && "/oauth-token".equals(path)) {
+                handleOAuthToken(s.getInetAddress(), in, out, headers);
+                return;
+            }
+
+            sendJson(out, 404, "Not Found", "{\"ok\":false,\"error\":\"Not found\"}");
+        } catch (Exception e) {
+            Log.w(TAG, "Client handling error: " + e.getMessage());
+        }
+    }
+
+    private void handleUpload(
+            BufferedInputStream in,
+            BufferedOutputStream out,
+            Map<String, String> headers,
+            Map<String, String> queryParams
+    ) throws Exception {
+        long contentLength = parseContentLength(headers.get("content-length"));
+        if (contentLength > MAX_UPLOAD_BYTES) {
+            sendJson(out, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"File exceeds 512 MB limit\"}");
+            return;
+        }
+        String contentType = headers.get("content-type");
+        if (contentType == null) contentType = "";
+        String lowerCt = contentType.toLowerCase(Locale.US);
+
+        String headerPin = headers.get("x-pin");
+        if (headerPin == null) headerPin = queryParams.get("pin");
+
+        if (lowerCt.startsWith("multipart/form-data")) {
+            String boundary = extractMultipartBoundary(contentType);
+            if (boundary == null || boundary.isEmpty()) {
+                sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Missing multipart boundary\"}");
+                return;
+            }
+            if (contentLength < 0) {
+                sendJson(out, 411, "Length Required", "{\"ok\":false,\"error\":\"Missing Content-Length\"}");
+                return;
+            }
+            handleMultipartUpload(in, out, boundary, contentLength, headerPin);
+            return;
+        }
+
+        // Raw binary upload mode
+        if (!verifyPin(headerPin)) {
+            sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"Invalid PIN\"}");
+            return;
+        }
+
+        String rawName = headers.get("x-filename");
+        if (rawName == null || rawName.isEmpty()) {
+            rawName = queryParams.get("filename");
+        }
+        String safeName = sanitizeFilename(rawName);
+        if (safeName.isEmpty()) {
+            safeName = "upload-" + System.currentTimeMillis() + ".bin";
+        }
+
+        File dest = allocateUniqueFile(getDownloadDir(), safeName);
+        long written = 0L;
+        try (FileOutputStream fos = new FileOutputStream(dest)) {
+            byte[] buf = new byte[IO_BUFFER_SIZE];
+            long remaining = contentLength >= 0 ? contentLength : MAX_UPLOAD_BYTES;
+            while (remaining > 0) {
+                int toRead = (int) Math.min(buf.length, remaining);
+                int r = in.read(buf, 0, toRead);
+                if (r < 0) break;
+                fos.write(buf, 0, r);
+                written += r;
+                remaining -= r;
+                if (written > MAX_UPLOAD_BYTES) {
+                    throw new IOException("Upload exceeded limit");
+                }
+            }
+            fos.flush();
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            dest.delete();
+            sendJson(out, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"Write failed\"}");
+            return;
+        }
+
+        touchActivity();
+        notifyUploaded(dest.getName(), written, dest.getAbsolutePath());
+        sendUploadOk(out, dest.getName(), written, dest.getAbsolutePath());
+    }
+
+    private void handleMultipartUpload(
+            BufferedInputStream in,
+            BufferedOutputStream out,
+            String boundary,
+            long contentLength,
+            String headerPin
+    ) throws Exception {
+        byte[] body = readExactBytes(in, contentLength, MAX_UPLOAD_BYTES);
+        byte[] boundaryBytes = ("--" + boundary).getBytes(StandardCharsets.ISO_8859_1);
+
+        String formPin = headerPin;
+        String fileName = null;
+        int fileDataStart = -1;
+        int fileDataEnd = -1;
+
+        int pos = indexOf(body, boundaryBytes, 0);
+        while (pos >= 0) {
+            int partStart = pos + boundaryBytes.length;
+            if (partStart + 1 < body.length && body[partStart] == '-' && body[partStart + 1] == '-') {
+                break; // end boundary
+            }
+            if (partStart + 1 < body.length && body[partStart] == '\r' && body[partStart + 1] == '\n') {
+                partStart += 2;
+            }
+            int nextBoundary = indexOf(body, boundaryBytes, partStart);
+            if (nextBoundary < 0) break;
+
+            int partEnd = nextBoundary;
+            if (partEnd >= 2 && body[partEnd - 2] == '\r' && body[partEnd - 1] == '\n') {
+                partEnd -= 2;
+            }
+
+            byte[] sep = "\r\n\r\n".getBytes(StandardCharsets.ISO_8859_1);
+            int headerEnd = indexOf(body, sep, partStart);
+            if (headerEnd >= 0 && headerEnd < partEnd) {
+                String partHeaders = new String(body, partStart, headerEnd - partStart, StandardCharsets.UTF_8);
+                int dataStart = headerEnd + 4;
+                String disp = extractHeaderLine(partHeaders, "content-disposition");
+                String name = extractParam(disp, "name");
+                String fn = extractParam(disp, "filename");
+
+                if ("pin".equalsIgnoreCase(name)) {
+                    formPin = new String(body, dataStart, partEnd - dataStart, StandardCharsets.UTF_8).trim();
+                } else if (fn != null && !fn.isEmpty() && fileName == null) {
+                    fileName = fn;
+                    fileDataStart = dataStart;
+                    fileDataEnd = partEnd;
+                }
+            }
+            pos = nextBoundary;
+        }
+
+        if (!verifyPin(formPin)) {
+            sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"Invalid PIN\"}");
+            return;
+        }
+        if (fileName == null || fileDataStart < 0 || fileDataEnd < fileDataStart) {
+            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"No file found in upload\"}");
+            return;
+        }
+
+        String safeName = sanitizeFilename(fileName);
+        if (safeName.isEmpty()) {
+            safeName = "upload-" + System.currentTimeMillis() + ".bin";
+        }
+        File dest = allocateUniqueFile(getDownloadDir(), safeName);
+        int len = fileDataEnd - fileDataStart;
+        try (FileOutputStream fos = new FileOutputStream(dest)) {
+            fos.write(body, fileDataStart, len);
+            fos.flush();
+        } catch (IOException e) {
+            //noinspection ResultOfMethodCallIgnored
+            dest.delete();
+            sendJson(out, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"Write failed\"}");
+            return;
+        }
+
+        touchActivity();
+        notifyUploaded(dest.getName(), len, dest.getAbsolutePath());
+        sendUploadOk(out, dest.getName(), len, dest.getAbsolutePath());
+    }
+
+    private void handleOAuthToken(
+            InetAddress remoteAddr,
+            BufferedInputStream in,
+            BufferedOutputStream out,
+            Map<String, String> headers
+    ) throws Exception {
+        if (remoteAddr == null || !(remoteAddr.isLoopbackAddress() || remoteAddr.isSiteLocalAddress())) {
+            sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"Local requests only\"}");
+            return;
+        }
+        long contentLength = parseContentLength(headers.get("content-length"));
+        if (contentLength <= 0 || contentLength > 64 * 1024) {
+            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid token payload\"}");
+            return;
+        }
+        byte[] body = readExactBytes(in, contentLength, 64 * 1024);
+        JSONObject json = new JSONObject(new String(body, StandardCharsets.UTF_8));
+        String provider = json.optString("provider", "");
+        String accessToken = json.optString("accessToken", "");
+        String code = json.optString("code", "");
+
+        if (accessToken.isEmpty() && code.isEmpty()) {
+            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Missing token or code\"}");
+            return;
+        }
+
+        touchActivity();
+        if (callback != null) {
+            callback.onOAuthCallback(provider, accessToken, code);
+        }
+        sendJson(out, 200, "OK", "{\"ok\":true}");
+    }
+
+    private void notifyUploaded(String filename, long size, String absPath) {
+        if (callback != null) {
+            callback.onFileUploaded(filename, size, absPath);
+        }
+    }
+
+    private void sendUploadOk(OutputStream out, String filename, long size, String absPath) throws Exception {
+        JSONObject json = new JSONObject();
+        json.put("ok", true);
+        json.put("filename", filename);
+        json.put("size", size);
+        json.put("path", absPath);
+        sendJson(out, 200, "OK", json.toString());
+    }
+
+    private void touchActivity() {
+        lastActivityMs.set(System.currentTimeMillis());
+    }
+
+    private boolean verifyPin(String candidate) {
+        String expected = this.activePin;
+        if (expected == null || expected.isEmpty()) {
+            return true;
+        }
+        if (candidate == null) return false;
+        return MessageDigest.isEqual(
+                expected.getBytes(StandardCharsets.UTF_8),
+                candidate.trim().getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    private static byte[] readHeaderBytes(InputStream in) throws IOException {
+        ByteArrayOutputStream baos = new ByteArrayOutputStream(512);
+        int state = 0;
+        while (baos.size() < MAX_HEADER_BYTES) {
+            int b = in.read();
+            if (b < 0) break;
+            baos.write(b);
+            if ((state == 0 && b == '\r')
+                    || (state == 1 && b == '\n')
+                    || (state == 2 && b == '\r')
+                    || (state == 3 && b == '\n')) {
+                state++;
+                if (state == 4) {
+                    return baos.toByteArray();
+                }
+            } else {
+                state = (b == '\r') ? 1 : 0;
+            }
+        }
+        return baos.size() > 0 ? baos.toByteArray() : null;
+    }
+
+    private static byte[] readExactBytes(InputStream in, long length, long maxBytes) throws IOException {
+        if (length > maxBytes) {
+            throw new IOException("Body exceeds max bytes");
+        }
+        int expected = (int) length;
+        byte[] data = new byte[expected];
+        int offset = 0;
+        while (offset < expected) {
+            int r = in.read(data, offset, expected - offset);
+            if (r < 0) break;
+            offset += r;
+        }
+        if (offset < expected) {
+            byte[] trimmed = new byte[offset];
+            System.arraycopy(data, 0, trimmed, 0, offset);
+            return trimmed;
+        }
+        return data;
+    }
+
+    private static long parseContentLength(String val) {
+        if (val == null || val.trim().isEmpty()) return -1L;
+        try {
+            return Long.parseLong(val.trim());
+        } catch (NumberFormatException e) {
+            return -1L;
+        }
+    }
+
+    private static Map<String, String> parseQuery(String query) {
+        Map<String, String> map = new HashMap<>();
+        if (query == null || query.isEmpty()) return map;
+        String[] pairs = query.split("&");
+        for (String pair : pairs) {
+            int eq = pair.indexOf('=');
+            if (eq > 0) {
+                try {
+                    String k = URLDecoder.decode(pair.substring(0, eq), "UTF-8");
+                    String v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8");
+                    map.put(k, v);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return map;
+    }
+
+    private static String extractMultipartBoundary(String contentType) {
+        String[] parts = contentType.split(";");
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (trimmed.toLowerCase(Locale.US).startsWith("boundary=")) {
+                String b = trimmed.substring(9).trim();
+                if (b.startsWith("\"") && b.endsWith("\"") && b.length() >= 2) {
+                    b = b.substring(1, b.length() - 1);
+                }
+                return b;
+            }
+        }
+        return null;
+    }
+
+    private static String extractHeaderLine(String headers, String targetLower) {
+        String[] lines = headers.split("\r\n");
+        for (String line : lines) {
+            int colon = line.indexOf(':');
+            if (colon > 0 && line.substring(0, colon).trim().equalsIgnoreCase(targetLower)) {
+                return line.substring(colon + 1).trim();
+            }
+        }
+        return "";
+    }
+
+    private static String extractParam(String headerValue, String paramName) {
+        if (headerValue == null || headerValue.isEmpty()) return null;
+        String key = paramName.toLowerCase(Locale.US) + "=";
+        String[] parts = headerValue.split(";");
+        for (String part : parts) {
+            String trimmed = part.trim();
+            if (trimmed.toLowerCase(Locale.US).startsWith(key)) {
+                String val = trimmed.substring(key.length()).trim();
+                if (val.startsWith("\"") && val.endsWith("\"") && val.length() >= 2) {
+                    val = val.substring(1, val.length() - 1);
+                }
+                return val;
+            }
+        }
+        return null;
+    }
+
+    private static int indexOf(byte[] haystack, byte[] needle, int fromIndex) {
+        if (needle.length == 0 || fromIndex >= haystack.length) return -1;
+        int max = haystack.length - needle.length;
+        for (int i = Math.max(0, fromIndex); i <= max; i++) {
+            boolean match = true;
+            for (int j = 0; j < needle.length; j++) {
+                if (haystack[i + j] != needle[j]) {
+                    match = false;
+                    break;
+                }
+            }
+            if (match) return i;
+        }
+        return -1;
+    }
+
+    static String sanitizeFilename(String raw) {
+        if (raw == null) return "";
+        String decoded = raw;
+        try {
+            decoded = URLDecoder.decode(raw, "UTF-8");
+        } catch (Exception ignored) {
+        }
+        decoded = decoded.replace('\\', '/');
+        int slash = decoded.lastIndexOf('/');
+        if (slash >= 0) {
+            decoded = decoded.substring(slash + 1);
+        }
+        decoded = decoded.replace("..", "");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < decoded.length(); i++) {
+            char c = decoded.charAt(i);
+            if (c < 32 || c == '<' || c == '>' || c == ':' || c == '"'
+                    || c == '/' || c == '\\' || c == '|' || c == '?' || c == '*') {
+                sb.append('_');
+            } else {
+                sb.append(c);
+            }
+        }
+        String cleaned = sb.toString().trim();
+        while (cleaned.startsWith(".")) {
+            cleaned = cleaned.substring(1).trim();
+        }
+        while (cleaned.endsWith(".")) {
+            cleaned = cleaned.substring(0, cleaned.length() - 1).trim();
+        }
+        if (cleaned.length() > 180) {
+            int dot = cleaned.lastIndexOf('.');
+            if (dot > 0 && cleaned.length() - dot <= 16) {
+                String ext = cleaned.substring(dot);
+                cleaned = cleaned.substring(0, 180 - ext.length()) + ext;
+            } else {
+                cleaned = cleaned.substring(0, 180);
+            }
+        }
+        return cleaned;
+    }
+
+    static File allocateUniqueFile(File dir, String filename) throws IOException {
+        File canonicalDir = dir.getCanonicalFile();
+        File candidate = new File(canonicalDir, filename).getCanonicalFile();
+        if (!candidate.getPath().startsWith(canonicalDir.getPath() + File.separator)
+                && !candidate.equals(canonicalDir)) {
+            candidate = new File(canonicalDir, "upload-" + System.currentTimeMillis() + ".bin").getCanonicalFile();
+        }
+        if (!candidate.exists()) {
+            return candidate;
+        }
+        int dot = filename.lastIndexOf('.');
+        String stem = dot > 0 ? filename.substring(0, dot) : filename;
+        String ext = dot > 0 ? filename.substring(dot) : "";
+        for (int i = 1; i < 1000; i++) {
+            File next = new File(canonicalDir, stem + " (" + i + ")" + ext).getCanonicalFile();
+            if (!next.exists()) return next;
+        }
+        return new File(canonicalDir, stem + "-" + System.currentTimeMillis() + ext).getCanonicalFile();
+    }
+
+    private void sendJson(OutputStream out, int code, String status, String json) throws IOException {
+        sendResponse(out, code, status, "application/json; charset=utf-8", json.getBytes(StandardCharsets.UTF_8));
+    }
+
+    private void sendResponse(OutputStream out, int code, String status, String contentType, byte[] body) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        sb.append("HTTP/1.1 ").append(code).append(' ').append(status).append("\r\n");
+        sb.append("Content-Type: ").append(contentType).append("\r\n");
+        sb.append("Content-Length: ").append(body.length).append("\r\n");
+        sb.append("Cache-Control: no-store\r\n");
+        sb.append("Access-Control-Allow-Origin: *\r\n");
+        sb.append("Access-Control-Allow-Headers: Content-Type, X-Filename, X-Pin\r\n");
+        sb.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+        sb.append("Connection: close\r\n\r\n");
+        out.write(sb.toString().getBytes(StandardCharsets.ISO_8859_1));
+        if (body.length > 0) {
+            out.write(body);
+        }
+        out.flush();
+    }
+
+    /**
+     * Detects the device's best LAN IPv4 address for Fire TV / Android TV / Wi-Fi / Ethernet.
+     * Skips loopback and link-local addresses and prefers wlan0/eth0 and RFC1918 LAN ranges.
+     */
+    public static String detectLocalIpAddress() {
+        String bestIp = null;
+        int bestScore = -1;
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            if (interfaces == null) return "127.0.0.1";
+            for (NetworkInterface nif : Collections.list(interfaces)) {
+                if (!nif.isUp() || nif.isLoopback()) continue;
+                String name = nif.getName() != null ? nif.getName().toLowerCase(Locale.US) : "";
+                int ifaceScore = 10;
+                if (name.startsWith("wlan") || name.startsWith("eth")) ifaceScore = 60;
+                else if (name.startsWith("en") || name.startsWith("ap")) ifaceScore = 40;
+                else if (name.startsWith("tun") || name.startsWith("ppp") || name.startsWith("rmnet") || name.startsWith("dummy")) {
+                    ifaceScore = 1;
+                }
+
+                for (InetAddress addr : Collections.list(nif.getInetAddresses())) {
+                    if (!(addr instanceof Inet4Address)) continue;
+                    if (addr.isLoopbackAddress() || addr.isLinkLocalAddress()) continue;
+                    String ip = addr.getHostAddress();
+                    if (ip == null || ip.startsWith("169.254.") || ip.startsWith("127.")) continue;
+
+                    int rangeScore = 5;
+                    if (ip.startsWith("192.168.")) rangeScore = 30;
+                    else if (ip.startsWith("10.")) rangeScore = 20;
+                    else if (ip.startsWith("172.")) {
+                        String[] octets = ip.split("\\.");
+                        if (octets.length >= 2) {
+                            try {
+                                int second = Integer.parseInt(octets[1]);
+                                if (second >= 16 && second <= 31) rangeScore = 18;
+                            } catch (NumberFormatException ignored) {
+                            }
+                        }
+                    }
+
+                    int total = ifaceScore + rangeScore;
+                    if (total > bestScore) {
+                        bestScore = total;
+                        bestIp = ip;
+                    }
+                }
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "IP detection error: " + e.getMessage());
+        }
+        return bestIp != null ? bestIp : "127.0.0.1";
+    }
+
+    private static String buildUploadPageHtml(String ip, int port) {
+        return "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<title>OmniVault Web Connect</title>"
+                + "<style>"
+                + "*{box-sizing:border-box;margin:0;padding:0}"
+                + "body{background:#090A0D;color:#F4F6FA;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:20px}"
+                + ".card{width:100%;max-width:440px;background:#12141B;border:1px solid #262A36;border-radius:16px;padding:24px;box-shadow:0 20px 60px rgba(0,0,0,.55)}"
+                + ".brand{display:flex;align-items:center;gap:10px;margin-bottom:6px}"
+                + ".dot{width:12px;height:12px;border-radius:3px;background:#E5A952}"
+                + "h1{font-size:20px;font-weight:700;letter-spacing:-0.01em}"
+                + ".sub{color:#8E96A8;font-size:13px;margin-bottom:20px}"
+                + "label{display:block;font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:#A5ADBE;margin-bottom:6px}"
+                + "input[type=text],input[type=password]{width:100%;background:#090A0D;border:1px solid #2B303E;border-radius:10px;color:#F4F6FA;padding:12px 14px;font-size:18px;letter-spacing:.2em;text-align:center;margin-bottom:16px;outline:none}"
+                + "input:focus{border-color:#E5A952}"
+                + ".drop{border:1.5px dashed #3A3F50;border-radius:14px;padding:26px 16px;text-align:center;cursor:pointer;transition:.15s;margin-bottom:14px;background:#0C0E13}"
+                + ".drop.over{border-color:#E5A952;background:#17150F}"
+                + ".drop strong{color:#E5A952;display:block;margin-bottom:4px;font-size:15px}"
+                + ".drop span{color:#8E96A8;font-size:12px}"
+                + "button{width:100%;background:#E5A952;color:#090A0D;border:none;border-radius:10px;padding:13px;font-size:15px;font-weight:700;cursor:pointer}"
+                + "button:disabled{opacity:.45;cursor:not-allowed}"
+                + ".bar{height:6px;background:#1E222E;border-radius:99px;overflow:hidden;margin-top:14px;display:none}"
+                + ".fill{height:100%;width:0;background:#E5A952;transition:width .1s}"
+                + ".status{margin-top:12px;font-size:13px;color:#A5ADBE;min-height:18px;word-break:break-word}"
+                + ".ok{color:#5BD18A}.err{color:#F26B6B}"
+                + ".list{margin-top:12px;font-size:12px;color:#8E96A8;max-height:120px;overflow:auto}"
+                + "</style></head><body><div class='card'>"
+                + "<div class='brand'><span class='dot'></span><h1>OmniVault Web Connect</h1></div>"
+                + "<div class='sub'>Send files straight to your TV &middot; http://" + ip + ":" + port + "</div>"
+                + "<label for='pin'>TV PIN</label>"
+                + "<input id='pin' type='text' inputmode='numeric' maxlength='12' placeholder='Enter PIN' autocomplete='off'>"
+                + "<div class='drop' id='drop'><strong>Choose or drop files</strong><span>Videos, APKs, subtitles, ZIPs, PDFs &mdash; up to 512 MB each</span>"
+                + "<input id='file' type='file' multiple hidden></div>"
+                + "<button id='send' disabled>Upload to TV</button>"
+                + "<div class='bar' id='bar'><div class='fill' id='fill'></div></div>"
+                + "<div class='status' id='status'></div>"
+                + "<div class='list' id='list'></div>"
+                + "</div><script>"
+                + "var drop=document.getElementById('drop'),inp=document.getElementById('file'),pin=document.getElementById('pin'),"
+                + "btn=document.getElementById('send'),bar=document.getElementById('bar'),fill=document.getElementById('fill'),"
+                + "st=document.getElementById('status'),list=document.getElementById('list'),files=[];"
+                + "function fmt(n){if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';return (n/1048576).toFixed(1)+' MB';}"
+                + "function render(){list.innerHTML=files.map(function(f){return '<div>&bull; '+f.name.replace(/</g,'&lt;')+' ('+fmt(f.size)+')</div>';}).join('');btn.disabled=files.length===0;}"
+                + "drop.onclick=function(){inp.click();};"
+                + "inp.onchange=function(){files=Array.prototype.slice.call(inp.files||[]);render();};"
+                + "['dragenter','dragover'].forEach(function(e){drop.addEventListener(e,function(ev){ev.preventDefault();drop.classList.add('over');});});"
+                + "['dragleave','drop'].forEach(function(e){drop.addEventListener(e,function(ev){ev.preventDefault();drop.classList.remove('over');});});"
+                + "drop.addEventListener('drop',function(ev){files=Array.prototype.slice.call(ev.dataTransfer.files||[]);render();});"
+                + "btn.onclick=async function(){"
+                + "if(!files.length)return;btn.disabled=true;bar.style.display='block';var ok=0;"
+                + "for(var i=0;i<files.length;i++){var f=files[i];st.className='status';st.textContent='Uploading '+f.name+' ('+(i+1)+'/'+files.length+')...';"
+                + "var res=await new Promise(function(resolve){"
+                + "var x=new XMLHttpRequest();x.open('POST','/upload',true);"
+                + "x.setRequestHeader('X-Pin',pin.value.trim());"
+                + "x.setRequestHeader('X-Filename',encodeURIComponent(f.name));"
+                + "x.setRequestHeader('Content-Type','application/octet-stream');"
+                + "x.upload.onprogress=function(e){if(e.lengthComputable){fill.style.width=Math.round((e.loaded/e.total)*100)+'%';}};"
+                + "x.onload=function(){resolve({s:x.status,t:x.responseText});};"
+                + "x.onerror=function(){resolve({s:0,t:'Network error'});};"
+                + "x.send(f);});"
+                + "if(res.s===200){ok++;}else{var msg='Upload failed';try{msg=JSON.parse(res.t).error||msg;}catch(e){}st.className='status err';st.textContent=msg;btn.disabled=false;return;}}"
+                + "fill.style.width='100%';st.className='status ok';st.textContent='Sent '+ok+' file'+(ok===1?'':'s')+' to OmniVault Downloads!';"
+                + "files=[];inp.value='';render();btn.disabled=true;};"
+                + "</script></body></html>";
+    }
+
+    private static String buildOAuthCallbackHtml() {
+        return "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<title>OmniVault Sign-In</title>"
+                + "<style>body{background:#090A0D;color:#F4F6FA;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px;text-align:center}"
+                + ".card{background:#12141B;border:1px solid #262A36;border-radius:16px;padding:28px 32px;max-width:420px}"
+                + "h1{font-size:19px;color:#E5A952;margin-bottom:8px}p{font-size:14px;color:#A5ADBE}</style></head>"
+                + "<body><div class='card'><h1 id='h'>Completing sign-in&hellip;</h1><p id='p'>Please wait a moment.</p></div>"
+                + "<script>"
+                + "(function(){"
+                + "var hash=new URLSearchParams((window.location.hash||'').replace(/^#/,''));"
+                + "var qs=new URLSearchParams(window.location.search||'');"
+                + "var token=hash.get('access_token')||qs.get('access_token')||'';"
+                + "var code=qs.get('code')||'';"
+                + "var provider=qs.get('oauth_provider')||qs.get('provider')||hash.get('state')||qs.get('state')||'';"
+                + "var err=qs.get('error')||hash.get('error')||'';"
+                + "var h=document.getElementById('h'),p=document.getElementById('p');"
+                + "if(err){h.textContent='Sign-in cancelled';p.textContent=err;return;}"
+                + "if(!token&&!code){h.textContent='No token received';p.textContent='Return to OmniVault and try again.';return;}"
+                + "fetch('/oauth-token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:provider,accessToken:token,code:code})})"
+                + ".then(function(r){if(r.ok){h.textContent='Signed in!';p.textContent='Returning to OmniVault\\u2026';setTimeout(function(){window.close();},900);}else{h.textContent='Sign-in failed';p.textContent='Server rejected callback.';}})"
+                + ".catch(function(){h.textContent='Connection lost';p.textContent='Return to OmniVault and retry.';});"
+                + "})();"
+                + "</script></body></html>";
+    }
+}

@@ -1,0 +1,677 @@
+import { createStore, load, save } from "./store";
+
+export type CloudProvider = "webdav" | "gdrive" | "onedrive" | "dropbox";
+export type OAuthProvider = "gdrive" | "onedrive" | "dropbox";
+
+export interface CloudEntry {
+  name: string;
+  dir: boolean;
+  size: number;
+  mtime: number;
+  /** Provider-specific path or ID (e.g. WebDAV href path, GDrive fileId, OneDrive itemId, Dropbox path_lower). */
+  path: string;
+  /** Canonical download/PROPFIND URL (used by WebDAV). */
+  href: string;
+  mime?: string;
+}
+
+export interface WebDavConn {
+  id: string;
+  name: string;
+  url: string;
+  username: string;
+  /** Stored only in session memory unless persistPassword === true. */
+  password?: string;
+  persistPassword?: boolean;
+}
+
+export interface OAuthToken {
+  accessToken: string;
+  expiresAt?: number;
+  obtainedAt: number;
+}
+
+export interface OAuthProviderMeta {
+  id: OAuthProvider;
+  label: string;
+  shortLabel: string;
+  authUrl: string;
+  scope: string;
+  docsUrl: string;
+  setupHint: string;
+  envKey: "VITE_GOOGLE_CLIENT_ID" | "VITE_ONEDRIVE_CLIENT_ID" | "VITE_DROPBOX_CLIENT_ID";
+}
+
+export const OAUTH_META: Record<OAuthProvider, OAuthProviderMeta> = {
+  gdrive: {
+    id: "gdrive",
+    label: "Google Drive",
+    shortLabel: "Google Drive",
+    authUrl: "https://accounts.google.com/o/oauth2/v2/auth",
+    scope: "https://www.googleapis.com/auth/drive.readonly",
+    docsUrl: "https://console.cloud.google.com/apis/credentials",
+    setupHint: "Create an OAuth 2.0 Web Application Client ID in Google Cloud Console with Google Drive API enabled, and add the redirect URI below.",
+    envKey: "VITE_GOOGLE_CLIENT_ID",
+  },
+  onedrive: {
+    id: "onedrive",
+    label: "OneDrive",
+    shortLabel: "OneDrive",
+    authUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
+    scope: "Files.Read offline_access",
+    docsUrl: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
+    setupHint: "Register a Single-page application (SPA) in Microsoft Entra ID / Azure Portal, add Files.Read permission, and add the redirect URI below.",
+    envKey: "VITE_ONEDRIVE_CLIENT_ID",
+  },
+  dropbox: {
+    id: "dropbox",
+    label: "Dropbox",
+    shortLabel: "Dropbox",
+    authUrl: "https://www.dropbox.com/oauth2/authorize",
+    scope: "files.metadata.read files.content.read",
+    docsUrl: "https://www.dropbox.com/developers/apps",
+    setupHint: "Create a Scoped App in Dropbox App Console with files.metadata.read & files.content.read permissions, and add the redirect URI below.",
+    envKey: "VITE_DROPBOX_CLIENT_ID",
+  },
+};
+
+export const OAUTH_PROVIDERS: OAuthProvider[] = ["gdrive", "onedrive", "dropbox"];
+
+const LS_OAUTH_CLIENTS = "ov.oauth.clients";
+const LS_WEBDAV_CONNS = "ov.webdav.conns";
+const SS_OAUTH_TOKENS = "ov.oauth.tokens";
+const SS_OAUTH_STATE = "ov.oauth.state";
+
+/** In-memory password cache for WebDAV accounts where user did NOT opt in to localStorage persistence. */
+const sessionPasswords = new Map<string, string>();
+
+function loadSessionTokens(): Partial<Record<OAuthProvider, OAuthToken>> {
+  try {
+    const raw = sessionStorage.getItem(SS_OAUTH_TOKENS);
+    return raw ? (JSON.parse(raw) as Partial<Record<OAuthProvider, OAuthToken>>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSessionTokens(tokens: Partial<Record<OAuthProvider, OAuthToken>>) {
+  try {
+    sessionStorage.setItem(SS_OAUTH_TOKENS, JSON.stringify(tokens));
+  } catch {
+    /* sandboxed storage */
+  }
+}
+
+function readEnvClientId(p: OAuthProvider): string {
+  const env = import.meta.env;
+  if (p === "gdrive") return (env.VITE_GOOGLE_CLIENT_ID ?? "").trim();
+  if (p === "onedrive") return (env.VITE_ONEDRIVE_CLIENT_ID ?? "").trim();
+  return (env.VITE_DROPBOX_CLIENT_ID ?? "").trim();
+}
+
+export const isNativeCloudEnv = (): boolean =>
+  typeof window !== "undefined" && Boolean(window.__OMNIVAULT_NATIVE__ || window.OmniVaultNative?.isNative?.());
+
+export function getCloudDisplayName(provider: CloudProvider): string {
+  if (provider === "webdav") return "WebDAV";
+  return OAUTH_META[provider].label;
+}
+
+export const cloudStore = createStore<{
+  webdavs: WebDavConn[];
+  oauthClients: Partial<Record<OAuthProvider, string>>;
+  tokens: Partial<Record<OAuthProvider, OAuthToken>>;
+}>({
+  webdavs: load<WebDavConn[]>(LS_WEBDAV_CONNS, []),
+  oauthClients: load<Partial<Record<OAuthProvider, string>>>(LS_OAUTH_CLIENTS, {}),
+  tokens: loadSessionTokens(),
+});
+
+// Hydrate any user-persisted WebDAV passwords into memory map
+cloudStore.get().webdavs.forEach((w) => {
+  if (w.password) sessionPasswords.set(w.id, w.password);
+});
+
+/* ---------- OAuth Client ID & Token helpers ---------- */
+
+export function getOAuthClientId(provider: OAuthProvider): string {
+  const stored = (cloudStore.get().oauthClients[provider] ?? "").trim();
+  if (stored) return stored;
+  return readEnvClientId(provider);
+}
+
+export function getOAuthClientSource(provider: OAuthProvider): "local" | "env" | "none" {
+  if ((cloudStore.get().oauthClients[provider] ?? "").trim()) return "local";
+  if (readEnvClientId(provider)) return "env";
+  return "none";
+}
+
+export function hasOAuthClientId(provider: OAuthProvider): boolean {
+  return Boolean(getOAuthClientId(provider));
+}
+
+export function setOAuthClientId(provider: OAuthProvider, clientId: string) {
+  const next = { ...cloudStore.get().oauthClients, [provider]: clientId.trim() };
+  if (!clientId.trim()) delete next[provider];
+  save(LS_OAUTH_CLIENTS, next);
+  cloudStore.set({ oauthClients: next });
+}
+
+export function getOAuthToken(provider: OAuthProvider): string | null {
+  const t = cloudStore.get().tokens[provider];
+  if (!t?.accessToken) return null;
+  if (t.expiresAt && Date.now() >= t.expiresAt) return null;
+  return t.accessToken;
+}
+
+export function saveOAuthToken(provider: OAuthProvider, accessToken: string, expiresInSec?: number) {
+  const next: Partial<Record<OAuthProvider, OAuthToken>> = {
+    ...cloudStore.get().tokens,
+    [provider]: {
+      accessToken,
+      obtainedAt: Date.now(),
+      expiresAt: expiresInSec ? Date.now() + expiresInSec * 1000 : undefined,
+    },
+  };
+  saveSessionTokens(next);
+  cloudStore.set({ tokens: next });
+}
+
+export function clearOAuthToken(provider: OAuthProvider) {
+  const next = { ...cloudStore.get().tokens };
+  delete next[provider];
+  saveSessionTokens(next);
+  cloudStore.set({ tokens: next });
+}
+
+export function getOAuthRedirectUri(provider: OAuthProvider): string {
+  if (isNativeCloudEnv()) {
+    return `http://127.0.0.1:8080/oauth-callback?oauth_provider=${provider}`;
+  }
+  return `${window.location.origin}/?oauth_provider=${provider}`;
+}
+
+function makeStateNonce(provider: OAuthProvider): string {
+  const arr = new Uint8Array(12);
+  crypto.getRandomValues(arr);
+  const nonce = Array.from(arr, (b) => b.toString(16).padStart(2, "0")).join("");
+  const val = `${provider}:${nonce}`;
+  try {
+    sessionStorage.setItem(SS_OAUTH_STATE, val);
+  } catch {
+    /* ignore */
+  }
+  return val;
+}
+
+export function buildOAuthUrl(provider: OAuthProvider, clientId?: string): string {
+  const id = (clientId ?? getOAuthClientId(provider)).trim();
+  const meta = OAUTH_META[provider];
+  const params = new URLSearchParams({
+    client_id: id,
+    redirect_uri: getOAuthRedirectUri(provider),
+    response_type: "token",
+    scope: meta.scope,
+    state: makeStateNonce(provider),
+  });
+  if (provider === "gdrive") {
+    params.set("include_granted_scopes", "true");
+    params.set("prompt", "select_account");
+  } else if (provider === "onedrive") {
+    params.set("prompt", "select_account");
+  }
+  return `${meta.authUrl}?${params.toString()}`;
+}
+
+export interface OAuthLaunchResult {
+  mode: "popup" | "native";
+  url: string;
+  blocked?: boolean;
+}
+
+/**
+ * Opens an OAuth 2.0 sign-in flow:
+ * - On Laptop / Web: opens a centered 500x660 popup window (never a full tab).
+ * - On APK (native bridge): launches loopback auth via `OmniVaultNative.openAuthUrl(url)`
+ *   to avoid Google's `403 disallowed_useragent` inside WebViews.
+ */
+export function openOAuthPopup(provider: OAuthProvider, clientId?: string): OAuthLaunchResult {
+  const id = (clientId ?? getOAuthClientId(provider)).trim();
+  if (!id) {
+    throw new Error(`No OAuth Client ID configured for ${OAUTH_META[provider].label}.`);
+  }
+  const url = buildOAuthUrl(provider, id);
+  if (isNativeCloudEnv() && window.OmniVaultNative?.openAuthUrl) {
+    window.OmniVaultNative.openAuthUrl(url);
+    return { mode: "native", url };
+  }
+  const width = 500;
+  const height = 660;
+  const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
+  const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
+  const features = `width=${width},height=${height},left=${left},top=${top},menubar=no,toolbar=no,location=yes,status=no,resizable=yes,scrollbars=yes`;
+  const win = window.open(url, "ov-oauth", features);
+  return { mode: "popup", url, blocked: !win };
+}
+
+/** Parses OAuth callback params from current location (supports popup hash/query). */
+export function parseOAuthCallback(loc: Location = window.location): {
+  provider: OAuthProvider;
+  accessToken?: string;
+  expiresIn?: number;
+  code?: string;
+  error?: string;
+} | null {
+  const search = new URLSearchParams(loc.search);
+  const hashRaw = loc.hash.startsWith("#") ? loc.hash.slice(1) : loc.hash;
+  const hash = new URLSearchParams(hashRaw);
+  const state = hash.get("state") || search.get("state") || "";
+  const stateProvider = state.includes(":") ? state.split(":")[0] : "";
+  const rawProvider = search.get("oauth_provider") || hash.get("oauth_provider") || stateProvider;
+  if (rawProvider !== "gdrive" && rawProvider !== "onedrive" && rawProvider !== "dropbox") {
+    return null;
+  }
+  const accessToken = hash.get("access_token") || search.get("access_token") || undefined;
+  const expiresRaw = hash.get("expires_in") || search.get("expires_in");
+  const code = search.get("code") || hash.get("code") || undefined;
+  const error = hash.get("error_description") || hash.get("error") || search.get("error_description") || search.get("error") || undefined;
+  if (!accessToken && !code && !error) return null;
+  return {
+    provider: rawProvider,
+    accessToken,
+    expiresIn: expiresRaw ? Number(expiresRaw) || undefined : undefined,
+    code,
+    error,
+  };
+}
+
+/* ---------- WebDAV / Nextcloud / ownCloud (100% REAL, ZERO API KEYS) ---------- */
+
+function normalizeWebDavUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error("Server URL is required.");
+  let parsed: URL;
+  try {
+    parsed = new URL(/^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`);
+  } catch {
+    throw new Error("Invalid WebDAV server URL.");
+  }
+  if (!parsed.pathname.endsWith("/")) parsed.pathname += "/";
+  return parsed.toString();
+}
+
+function encodeBasicAuth(username: string, password: string): string {
+  const bytes = new TextEncoder().encode(`${username}:${password}`);
+  let bin = "";
+  bytes.forEach((b) => (bin += String.fromCharCode(b)));
+  return `Basic ${btoa(bin)}`;
+}
+
+function buildWebDavHeaders(conn: WebDavConn, extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  const pass = conn.password ?? sessionPasswords.get(conn.id) ?? "";
+  if (conn.username || pass) {
+    headers.Authorization = encodeBasicAuth(conn.username, pass);
+  }
+  return headers;
+}
+
+function getTagText(el: Element, localName: string): string {
+  const nsNodes = el.getElementsByTagNameNS("*", localName);
+  if (nsNodes.length > 0) return nsNodes[0].textContent?.trim() ?? "";
+  const plain = el.getElementsByTagName(localName);
+  if (plain.length > 0) return plain[0].textContent?.trim() ?? "";
+  return "";
+}
+
+function hasCollectionResourceType(el: Element): boolean {
+  const rtNs = el.getElementsByTagNameNS("*", "resourcetype");
+  const rt = rtNs.length > 0 ? rtNs[0] : el.getElementsByTagName("resourcetype")[0];
+  if (!rt) return false;
+  return rt.getElementsByTagNameNS("*", "collection").length > 0 || rt.getElementsByTagName("collection").length > 0;
+}
+
+function decodePathSafe(p: string): string {
+  try {
+    return decodeURIComponent(p);
+  } catch {
+    return p;
+  }
+}
+
+function stripTrailingSlash(p: string): string {
+  return p.length > 1 ? p.replace(/\/+$/, "") : p;
+}
+
+function parsePropfindXml(xmlText: string, baseUrl: string): CloudEntry[] {
+  const doc = new DOMParser().parseFromString(xmlText, "application/xml");
+  const parseErr = doc.getElementsByTagName("parsererror");
+  if (parseErr.length > 0) {
+    throw new Error("Server returned invalid XML for PROPFIND. Verify the WebDAV endpoint URL.");
+  }
+  const responsesNs = doc.getElementsByTagNameNS("*", "response");
+  const responses = responsesNs.length > 0 ? Array.from(responsesNs) : Array.from(doc.getElementsByTagName("response"));
+
+  const base = new URL(baseUrl);
+  const basePath = stripTrailingSlash(decodePathSafe(base.pathname));
+  const out: CloudEntry[] = [];
+
+  for (const res of responses) {
+    const rawHref = getTagText(res, "href");
+    if (!rawHref) continue;
+    let resolved: URL;
+    try {
+      resolved = new URL(rawHref, base.origin);
+    } catch {
+      continue;
+    }
+    const itemPath = stripTrailingSlash(decodePathSafe(resolved.pathname));
+    // Skip the requested directory itself
+    if (itemPath === basePath) continue;
+
+    const dir = hasCollectionResourceType(res);
+    const segments = itemPath.split("/").filter(Boolean);
+    const name = segments[segments.length - 1] || resolved.hostname;
+    const lenStr = getTagText(res, "getcontentlength");
+    const size = dir ? 0 : Math.max(0, parseInt(lenStr, 10) || 0);
+    const modStr = getTagText(res, "getlastmodified");
+    const mtime = modStr ? Date.parse(modStr) || Date.now() : Date.now();
+    const mime = getTagText(res, "getcontenttype") || undefined;
+
+    out.push({
+      name,
+      dir,
+      size,
+      mtime,
+      path: resolved.toString(),
+      href: resolved.toString(),
+      mime,
+    });
+  }
+  return out;
+}
+
+function formatWebDavError(err: unknown, url: string): Error {
+  const msg = err instanceof Error ? err.message : String(err);
+  if (err instanceof TypeError || /failed to fetch|networkerror|load failed/i.test(msg)) {
+    return new Error(
+      `Connection blocked by browser CORS or network policy for ${url}. Enable CORS (Allow-Origin + PROPFIND/Authorization headers) on your WebDAV/Nextcloud server, or use the OmniVault Android TV APK.`,
+    );
+  }
+  return err instanceof Error ? err : new Error(msg);
+}
+
+const PROPFIND_BODY = `<?xml version="1.0" encoding="utf-8"?>
+<d:propfind xmlns:d="DAV:">
+  <d:prop>
+    <d:resourcetype/>
+    <d:getcontentlength/>
+    <d:getlastmodified/>
+    <d:getcontenttype/>
+  </d:prop>
+</d:propfind>`;
+
+export async function listWebDav(conn: WebDavConn, targetUrl?: string): Promise<CloudEntry[]> {
+  const url = normalizeWebDavUrl(targetUrl || conn.url);
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: "PROPFIND",
+      headers: buildWebDavHeaders(conn, {
+        Depth: "1",
+        "Content-Type": "application/xml; charset=utf-8",
+      }),
+      body: PROPFIND_BODY,
+    });
+  } catch (err) {
+    throw formatWebDavError(err, url);
+  }
+  if (res.status === 401 || res.status === 403) {
+    throw new Error(`Authentication failed (${res.status}). Check your username and password / app password.`);
+  }
+  if (res.status === 404) {
+    throw new Error(`WebDAV path not found (404): ${url}`);
+  }
+  if (!res.ok && res.status !== 207) {
+    throw new Error(`WebDAV server returned HTTP ${res.status} (${res.statusText || "error"}).`);
+  }
+  const xml = await res.text();
+  return parsePropfindXml(xml, url);
+}
+
+export async function connectWebDav(input: {
+  name: string;
+  url: string;
+  username: string;
+  password: string;
+  persistPassword?: boolean;
+}): Promise<{ conn: WebDavConn; entries: CloudEntry[] }> {
+  const url = normalizeWebDavUrl(input.url);
+  const name = input.name.trim() || new URL(url).hostname;
+  const id = `webdav:${url}`;
+  const conn: WebDavConn = {
+    id,
+    name,
+    url,
+    username: input.username.trim(),
+    password: input.password,
+    persistPassword: Boolean(input.persistPassword),
+  };
+
+  // Validate live connection immediately with real PROPFIND Depth: 1
+  const entries = await listWebDav(conn, url);
+
+  // Save password in memory map; only persist to localStorage when explicitly opted in
+  if (input.password) sessionPasswords.set(id, input.password);
+  const storedConn: WebDavConn = {
+    id,
+    name,
+    url,
+    username: conn.username,
+    persistPassword: conn.persistPassword,
+    ...(conn.persistPassword ? { password: input.password } : {}),
+  };
+  const next = [...cloudStore.get().webdavs.filter((w) => w.id !== id), storedConn];
+  save(LS_WEBDAV_CONNS, next);
+  cloudStore.set({ webdavs: next });
+
+  return { conn: storedConn, entries };
+}
+
+export function getWebDavConn(id: string): WebDavConn | undefined {
+  const conn = cloudStore.get().webdavs.find((w) => w.id === id);
+  if (!conn) return undefined;
+  return { ...conn, password: conn.password ?? sessionPasswords.get(id) };
+}
+
+export function removeWebDav(id: string) {
+  sessionPasswords.delete(id);
+  const next = cloudStore.get().webdavs.filter((w) => w.id !== id);
+  save(LS_WEBDAV_CONNS, next);
+  cloudStore.set({ webdavs: next });
+}
+
+export async function downloadWebDav(conn: WebDavConn, href: string): Promise<Blob> {
+  let res: Response;
+  try {
+    res = await fetch(href, {
+      method: "GET",
+      headers: buildWebDavHeaders(conn),
+    });
+  } catch (err) {
+    throw formatWebDavError(err, href);
+  }
+  if (!res.ok) {
+    throw new Error(`WebDAV download failed (HTTP ${res.status}).`);
+  }
+  return await res.blob();
+}
+
+/* ---------- Google Drive REST API v3 ---------- */
+
+interface GDriveFile {
+  id: string;
+  name: string;
+  mimeType: string;
+  size?: string;
+  modifiedTime?: string;
+}
+
+export async function listGoogleDrive(token: string, folderId = "root"): Promise<CloudEntry[]> {
+  const q = `'${folderId.replace(/'/g, "\\'")}' in parents and trashed = false`;
+  const params = new URLSearchParams({
+    q,
+    fields: "files(id,name,mimeType,size,modifiedTime)",
+    pageSize: "200",
+    orderBy: "folder,name_natural",
+    supportsAllDrives: "true",
+    includeItemsFromAllDrives: "true",
+  });
+  const res = await fetch(`https://www.googleapis.com/drive/v3/files?${params}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 401) throw new Error("Google Drive session expired — sign in again.");
+  if (!res.ok) throw new Error(`Google Drive API error (HTTP ${res.status}).`);
+  const data = (await res.json()) as { files?: GDriveFile[] };
+  return (data.files ?? []).map((f) => ({
+    name: f.name,
+    dir: f.mimeType === "application/vnd.google-apps.folder",
+    size: Number(f.size) || 0,
+    mtime: f.modifiedTime ? Date.parse(f.modifiedTime) || Date.now() : Date.now(),
+    path: f.id,
+    href: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.id)}?alt=media`,
+    mime: f.mimeType,
+  }));
+}
+
+export async function downloadGoogleDrive(token: string, fileId: string): Promise<Blob> {
+  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(fileId)}?alt=media`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 401) throw new Error("Google Drive session expired — sign in again.");
+  if (!res.ok) {
+    throw new Error(`Google Drive download failed (HTTP ${res.status}). Google Docs/Sheets must be exported first.`);
+  }
+  return await res.blob();
+}
+
+/* ---------- Microsoft OneDrive Graph API v1.0 ---------- */
+
+interface OneDriveItem {
+  id: string;
+  name: string;
+  size?: number;
+  lastModifiedDateTime?: string;
+  folder?: object;
+  file?: { mimeType?: string };
+}
+
+export async function listOneDrive(token: string, itemId = "root"): Promise<CloudEntry[]> {
+  const base =
+    itemId === "root"
+      ? "https://graph.microsoft.com/v1.0/me/drive/root/children"
+      : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(itemId)}/children`;
+  const res = await fetch(`${base}?$top=200`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 401) throw new Error("OneDrive session expired — sign in again.");
+  if (!res.ok) throw new Error(`OneDrive API error (HTTP ${res.status}).`);
+  const data = (await res.json()) as { value?: OneDriveItem[] };
+  return (data.value ?? []).map((it) => ({
+    name: it.name,
+    dir: Boolean(it.folder),
+    size: Number(it.size) || 0,
+    mtime: it.lastModifiedDateTime ? Date.parse(it.lastModifiedDateTime) || Date.now() : Date.now(),
+    path: it.id,
+    href: `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(it.id)}/content`,
+    mime: it.file?.mimeType,
+  }));
+}
+
+export async function downloadOneDrive(token: string, itemId: string): Promise<Blob> {
+  const res = await fetch(`https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(itemId)}/content`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (res.status === 401) throw new Error("OneDrive session expired — sign in again.");
+  if (!res.ok) throw new Error(`OneDrive download failed (HTTP ${res.status}).`);
+  return await res.blob();
+}
+
+/* ---------- Dropbox API v2 ---------- */
+
+interface DropboxEntry {
+  ".tag": "file" | "folder" | "deleted";
+  name: string;
+  path_lower?: string;
+  path_display?: string;
+  size?: number;
+  server_modified?: string;
+}
+
+export async function listDropbox(token: string, path = ""): Promise<CloudEntry[]> {
+  const res = await fetch("https://api.dropboxapi.com/2/files/list_folder", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      path: path === "/" ? "" : path,
+      limit: 200,
+    }),
+  });
+  if (res.status === 401) throw new Error("Dropbox session expired — sign in again.");
+  if (!res.ok) throw new Error(`Dropbox API error (HTTP ${res.status}).`);
+  const data = (await res.json()) as { entries?: DropboxEntry[] };
+  return (data.entries ?? [])
+    .filter((e) => e[".tag"] !== "deleted")
+    .map((e) => ({
+      name: e.name,
+      dir: e[".tag"] === "folder",
+      size: Number(e.size) || 0,
+      mtime: e.server_modified ? Date.parse(e.server_modified) || Date.now() : Date.now(),
+      path: e.path_lower ?? e.path_display ?? `/${e.name}`,
+      href: e.path_lower ?? e.path_display ?? `/${e.name}`,
+    }));
+}
+
+export async function downloadDropbox(token: string, path: string): Promise<Blob> {
+  const res = await fetch("https://content.dropboxapi.com/2/files/download", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${token}`,
+      "Dropbox-API-Arg": JSON.stringify({ path }),
+    },
+  });
+  if (res.status === 401) throw new Error("Dropbox session expired — sign in again.");
+  if (!res.ok) throw new Error(`Dropbox download failed (HTTP ${res.status}).`);
+  return await res.blob();
+}
+
+/* ---------- Unified VFS Dispatchers ---------- */
+
+export async function listCloudFolder(provider: CloudProvider, cloudId: string, pathOrHref = ""): Promise<CloudEntry[]> {
+  if (provider === "webdav") {
+    const conn = getWebDavConn(cloudId);
+    if (!conn) throw new Error("WebDAV account is no longer configured. Re-add it in Transfer → LAN & Cloud.");
+    return await listWebDav(conn, pathOrHref || conn.url);
+  }
+  const token = getOAuthToken(provider);
+  if (!token) throw new Error(`${getCloudDisplayName(provider)} is not signed in. Reconnect in Transfer → LAN & Cloud.`);
+  if (provider === "gdrive") return await listGoogleDrive(token, pathOrHref || "root");
+  if (provider === "onedrive") return await listOneDrive(token, pathOrHref || "root");
+  return await listDropbox(token, pathOrHref || "");
+}
+
+export async function downloadCloudFile(provider: CloudProvider, cloudId: string, pathOrHref: string): Promise<Blob> {
+  if (provider === "webdav") {
+    const conn = getWebDavConn(cloudId);
+    if (!conn) throw new Error("WebDAV account is no longer configured.");
+    return await downloadWebDav(conn, pathOrHref);
+  }
+  const token = getOAuthToken(provider);
+  if (!token) throw new Error(`${getCloudDisplayName(provider)} is not signed in.`);
+  if (provider === "gdrive") return await downloadGoogleDrive(token, pathOrHref);
+  if (provider === "onedrive") return await downloadOneDrive(token, pathOrHref);
+  return await downloadDropbox(token, pathOrHref);
+}

@@ -182,8 +182,18 @@ export function VolumeHud() {
   );
 }
 
+/** True when running inside the compiled Android TV / Fire TV APK (or built with VITE_APK=1). */
+export const isNativeApk = () =>
+  import.meta.env.VITE_APK === "1" ||
+  (typeof window !== "undefined" && Boolean(window.__OMNIVAULT_NATIVE__ || window.OmniVaultNative?.isNative?.()));
+
 /** Dual-Model Interactive Remote Simulator (Fire TV Voice Remote + Minimalist Mi TV Remote). */
 export function RemoteHud() {
+  if (isNativeApk()) return null;
+  return <RemoteHudInner />;
+}
+
+function RemoteHudInner() {
   const t = theme.use();
   const skin = t.remoteSkin ?? "fire";
   const okTimer = useRef<number | null>(null);
@@ -244,21 +254,34 @@ export function RemoteHud() {
           style={{ fontSize: "11px" }}
           dir="ltr"
         >
-          {/* Skin Switcher */}
-          <div className="mb-3 grid grid-cols-2 gap-1 rounded-full bg-white/8 p-0.5">
-            {(["fire", "mi"] as const).map((m) => (
-              <button
-                key={m}
-                tabIndex={-1}
-                onMouseDown={(e) => e.preventDefault()}
-                onClick={() => theme.set({ remoteSkin: m })}
-                className={`rounded-full py-1 text-[10px] font-bold tracking-wide transition ${
-                  skin === m ? "bg-white text-black" : "text-white/60 hover:text-white"
-                }`}
-              >
-                {m === "fire" ? "Fire TV" : "Mi TV"}
-              </button>
-            ))}
+          {/* Skin Switcher + Close */}
+          <div className="mb-3 flex items-center gap-1.5">
+            <div className="grid flex-1 grid-cols-2 gap-1 rounded-full bg-white/8 p-0.5">
+              {(["fire", "mi"] as const).map((m) => (
+                <button
+                  key={m}
+                  tabIndex={-1}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => theme.set({ remoteSkin: m })}
+                  className={`rounded-full py-1 text-[10px] font-bold tracking-wide transition ${
+                    skin === m ? "bg-white text-black" : "text-white/60 hover:text-white"
+                  }`}
+                >
+                  {m === "fire" ? "Fire TV" : "Mi TV"}
+                </button>
+              ))}
+            </div>
+            <button
+              tabIndex={-1}
+              data-nofocus
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={() => theme.set({ remote: false })}
+              className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full bg-white/8 text-white/60 transition hover:bg-white/20 hover:text-white"
+              aria-label="Close remote"
+              title="Close remote"
+            >
+              <X size={12} />
+            </button>
           </div>
 
           {/* Circular D-Pad */}

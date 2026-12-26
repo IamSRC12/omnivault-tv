@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowRight, Delete, FileVideo, Globe, Home, MousePointer2, PackagePlus, Pause, Play, Plus, RefreshCw, Shield, ShieldOff, Trash2, VenetianMask, X } from "lucide-react";
+import { ArrowRight, Delete, ExternalLink, FileVideo, Globe, Home, MousePointer2, PackagePlus, Pause, Play, Plus, RefreshCw, Shield, ShieldOff, Trash2, VenetianMask, X } from "lucide-react";
+import { isNativeApk } from "@/components/Chrome";
 import { ActionMenu, Bar, Btn, Ltr, Seg, Toggle } from "@/components/ui";
 import { overlayOpen, useRemote } from "@/lib/dpad";
 import { createStore, load, save, toast, ui } from "@/lib/store";
@@ -115,6 +116,82 @@ setInterval(() => {
   }
 }, 150);
 
+const normalizeUrl = (raw: string): string => {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "start") return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+};
+
+const isExternalUrl = (url: string): boolean => {
+  const trimmed = url.trim().toLowerCase();
+  if (!trimmed || trimmed === "start") return false;
+  const host = trimmed.replace(/^https?:\/\//, "").split(/[/?#]/)[0].split(":")[0];
+  if (!host || host === "example" || host.endsWith(".example")) return false;
+  return host === "localhost" || host.includes(".");
+};
+
+const openLiveBrowser = (rawUrl: string): "native" | "popup" | "invalid" => {
+  const fullUrl = normalizeUrl(rawUrl);
+  if (!fullUrl) return "invalid";
+  if (isNativeApk() && window.OmniVaultNative?.openBrowser) {
+    window.OmniVaultNative.openBrowser(fullUrl);
+    return "native";
+  }
+  const w = 1060;
+  const h = 700;
+  const left = Math.max(0, Math.round((window.screen.availWidth - w) / 2));
+  const top = Math.max(0, Math.round((window.screen.availHeight - h) / 2));
+  window.open(fullUrl, "ov-browser", `width=${w},height=${h},left=${left},top=${top},noopener,noreferrer`);
+  return "popup";
+};
+
+function recordCompletedDownload(name: string, size: number, dlUrl: string, blob?: Blob, page?: string) {
+  const safeSize = Math.max(1, size);
+  const folder = folderFor(name);
+  const savedName = uniqueName(folder, name);
+  const fileId = add(folder, {
+    name: savedName,
+    size: safeSize,
+    blob,
+    demoVideo: !blob && kindOf(savedName) === "video" ? true : undefined,
+    artSeed: !blob && kindOf(savedName) === "video" ? savedName : undefined,
+    archive: /\.zip$/i.test(savedName) || undefined,
+  });
+  let host = page ?? "direct";
+  if (!page) {
+    try { host = new URL(dlUrl).host || host; } catch { /* ignore */ }
+  }
+  const id = did++;
+  engine.set((s) => ({
+    selected: id,
+    list: [
+      {
+        id,
+        name: savedName,
+        url: dlUrl,
+        size: safeSize,
+        segs: [{ start: 0, end: safeSize, pos: safeSize, speed: 1 }],
+        n: 1,
+        status: "done",
+        folder,
+        steals: 0,
+        speed: 0,
+        page: host,
+        redirects: [],
+        fileId,
+      },
+      ...s.list,
+    ],
+  }));
+  if (savedName.toLowerCase().endsWith(".apk")) {
+    toast(`${savedName} ready`, [{ label: "Install APK", run: () => installApk(savedName, safeSize, fileId) }]);
+  } else {
+    toast(`${savedName} saved to ${get(folder)?.name}`);
+  }
+  return { savedName, folder, fileId };
+}
+
 const CODES: Record<string, [string, number]> = { "78421": ["StreamPlayer_universal.apk", 86e6], "12345": ["TVLauncher_2.8.apk", 22e6], "55010": ["SpeedTest_tv.apk", 18e6] };
 
 function ShortcodeBar({ onBrowse }: { onBrowse: (url: string) => void }) {
@@ -128,14 +205,80 @@ function ShortcodeBar({ onBrowse }: { onBrowse: (url: string) => void }) {
     setCode((c) => (d === "⌫" ? c.slice(0, -1) : fresh && c.length === 5 ? d : (c + d).slice(0, 6)));
     setFresh(false);
   };
+  const fetchDirectUrl = async (fullUrl: string, fileName: string) => {
+    setBusy(true);
+    setChain([`Checking ${fullUrl}…`]);
+    try {
+      let headOk = false;
+      let contentLen = 0;
+      try {
+        const headRes = await fetch(fullUrl, { method: "HEAD" });
+        if (headRes.ok) {
+          headOk = true;
+          contentLen = Number(headRes.headers.get("content-length") || 0);
+          setChain((c) => [...c, `HEAD ${headRes.status} OK${contentLen ? ` · ${fmtSize(contentLen)}` : ""}`]);
+        } else if (headRes.status !== 405 && headRes.status !== 501) {
+          setChain((c) => [...c, `HTTP ${headRes.status} ${headRes.statusText}`.trim()]);
+          toast(`Download failed: HTTP ${headRes.status}`);
+          return;
+        }
+      } catch (err) {
+        // HEAD may be blocked by CORS or method policies; let GET verify honestly.
+        if (err instanceof TypeError) throw err;
+      }
+
+      if (headOk && contentLen > 100 * 1024 * 1024) {
+        setChain((c) => [...c, "File > 100 MB — handing off to browser download"]);
+        openLiveBrowser(fullUrl);
+        toast("Large file — opened in browser to download directly");
+        return;
+      }
+
+      setChain((c) => [...c, "GET fetching file…"]);
+      const res = await fetch(fullUrl);
+      if (!res.ok) {
+        setChain((c) => [...c, `HTTP ${res.status} ${res.statusText}`.trim()]);
+        toast(`Download failed: HTTP ${res.status}`);
+        return;
+      }
+      const blob = await res.blob();
+      const saved = recordCompletedDownload(fileName, blob.size, fullUrl, blob);
+      setChain((c) => [...c, `200 OK · ${fmtSize(blob.size)} saved to ${get(saved.folder)?.name}`]);
+    } catch {
+      const modeRes = openLiveBrowser(fullUrl);
+      setChain((c) => [
+        ...c,
+        modeRes === "native"
+          ? "Direct fetch blocked (CORS) — handed off to native WebView download"
+          : "CORS / network blocked direct fetch — opened in browser window",
+      ]);
+      toast(
+        modeRes === "native"
+          ? "Direct fetch blocked — handed off to native browser"
+          : "CORS blocked direct fetch — opened URL in browser window",
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
   const run = () => {
     if (busy) return;
     if (mode === "url") {
-      if (!url.trim()) return;
-      const clean = url.replace(/^https?:\/\//, "");
-      const last = clean.split("?")[0].split("/").pop() ?? "";
-      if (/\.\w{2,4}$/.test(last) && clean.includes("/")) enqueue(last, 40e6 + last.length * 3e6, clean.split("/")[0], [], undefined, last.endsWith(".apk"));
-      else onBrowse(clean);
+      const raw = url.trim();
+      if (!raw) return;
+      const fullUrl = normalizeUrl(raw);
+      const clean = fullUrl.replace(/^https?:\/\//i, "");
+      const last = clean.split(/[?#]/)[0].split("/").pop() ?? "";
+      const isFileUrl = /\.[a-z0-9]{2,5}$/i.test(last) && clean.includes("/");
+      if (isFileUrl) {
+        if (isExternalUrl(fullUrl)) {
+          void fetchDirectUrl(fullUrl, last);
+        } else {
+          enqueue(last, 40e6 + last.length * 3e6, clean.split("/")[0], [], undefined, last.endsWith(".apk"));
+        }
+      } else {
+        onBrowse(isExternalUrl(fullUrl) ? fullUrl : clean);
+      }
       return;
     }
     if (code.length < 4) return toast("Enter a 4–6 digit shortcode");
@@ -261,7 +404,18 @@ function DownloadList({ onRefresh }: { onRefresh: (d: DL) => void }) {
 /* ---------- Browser ---------- */
 interface BTab { url: string; incog: boolean }
 const browser = createStore({ tabs: [{ url: "start", incog: false }] as BTab[], active: 0, blocked: 0, refreshing: 0 });
-const navigate = (url: string) => {
+const navigate = (rawUrl: string, launch = true) => {
+  const trimmed = rawUrl.trim() || "start";
+  if (isExternalUrl(trimmed)) {
+    const fullUrl = normalizeUrl(trimmed);
+    browser.set((s) => ({ tabs: s.tabs.map((t, i) => (i === s.active ? { ...t, url: fullUrl } : t)) }));
+    if (launch) {
+      const mode = openLiveBrowser(fullUrl);
+      toast(mode === "native" ? "Opened in native TV WebView browser" : "Opened in browser window");
+    }
+    return;
+  }
+  const url = trimmed === "start" ? "start" : trimmed.replace(/^https?:\/\//i, "");
   const ads = url.startsWith("news") ? 7 : url.startsWith("video") ? 4 : url.startsWith("files") ? 3 : 0;
   browser.set((s) => ({ tabs: s.tabs.map((t, i) => (i === s.active ? { ...t, url } : t)), blocked: s.blocked + (opts.get().adblock ? ads : 0) }));
 };
@@ -305,7 +459,12 @@ function Page({ url }: { url: string }) {
   if (url === "start")
     return (
       <div className="space-y-3 p-6">
-        <div className="text-[1.57rem] font-bold">Private start page</div>
+        <div className="flex items-center justify-between gap-3">
+          <div className="text-[1.57rem] font-bold">Private start page</div>
+          <Btn sm kind="primary" onClick={() => navigate("https://duckduckgo.com")}>
+            <ExternalLink size={13} /> Open Live Browser
+          </Btn>
+        </div>
         <div className="grid grid-cols-3 gap-3">
           {link("video.example/expedition", "▶ Video page (HLS/DASH)")}
           {link("files.example", "⬇ File mirror")}
@@ -357,12 +516,25 @@ function Page({ url }: { url: string }) {
         {link("start", "← Back to start page")}
       </div>
     );
+  const fullUrl = normalizeUrl(url);
+  const native = isNativeApk() && Boolean(window.OmniVaultNative?.openBrowser);
   return (
-    <div className="p-10 text-center">
-      <Globe size={40} className="mx-auto mb-3" />
-      <Ltr className="mono">{url}</Ltr>
-      <div className="mt-2 text-[0.93rem] text-white/55">Offline prototype: external sites aren’t fetched. Try the start page links.</div>
-      <div className="mx-auto mt-4 max-w-xs">{link("start", "Go to start page")}</div>
+    <div className="mx-auto max-w-xl p-10 text-center">
+      <Globe size={40} className="mx-auto mb-3 text-accent" />
+      <Ltr className="mono block truncate text-[0.96rem] font-semibold">{fullUrl || url}</Ltr>
+      <div className="mt-2.5 text-[0.93rem] leading-relaxed text-white/65">
+        {native
+          ? "Launched in OmniVault’s embedded Android TV WebView browser with D-pad cursor, ad-blocker, and download handoff."
+          : "Opened in browser window — full embedded D-Pad WebView runs natively on the OmniVault APK."}
+      </div>
+      <div className="mt-5 flex flex-wrap justify-center gap-2.5">
+        <Btn kind="primary" data-autofocus onClick={() => openLiveBrowser(fullUrl)}>
+          <ExternalLink size={14} /> Open again
+        </Btn>
+        <Btn onClick={() => navigate("start")}>
+          <Home size={14} /> Back to start page
+        </Btn>
+      </div>
     </div>
   );
 }
@@ -413,7 +585,17 @@ function Browser() {
       </div>
       <div className="flex items-center gap-2 px-2 py-1.5">
         <Btn sm aria-label="Start page" onClick={() => navigate("start")}><Home size={13} /></Btn>
-        <input className="input mono flex-1 !py-1 !text-[0.89rem]" dir="ltr" placeholder={tab.incog ? "Incognito — nothing is saved" : "Enter address"} value={addr} onChange={(e) => setAddr(e.target.value)} onKeyDown={(e) => e.key === "Enter" && navigate(addr.replace(/^https?:\/\//, "") || "start")} />
+        <input className="input mono flex-1 !py-1 !text-[0.89rem]" dir="ltr" placeholder={tab.incog ? "Incognito — nothing is saved" : "Enter address (e.g. duckduckgo.com)"} value={addr} onChange={(e) => setAddr(e.target.value)} onKeyDown={(e) => e.key === "Enter" && navigate(addr.trim() || "start")} />
+        <Btn
+          sm
+          kind="primary"
+          onClick={() => {
+            const target = addr.trim() || (tab.url !== "start" ? tab.url : "https://duckduckgo.com");
+            navigate(isExternalUrl(target) ? target : "https://duckduckgo.com");
+          }}
+        >
+          <ExternalLink size={13} /> Open Live Browser
+        </Btn>
         <Btn sm on={cursor} onClick={() => { setCursor(!cursor); if (!cursor) setTimeout(() => area.current?.focus(), 30); }}><MousePointer2 size={13} /> Cursor</Btn>
         <Btn sm on={o.adblock} onClick={() => opts.set({ adblock: !o.adblock })}>{o.adblock ? <Shield size={13} /> : <ShieldOff size={13} />} {b.blocked} blocked</Btn>
         <Btn sm onClick={() => { const u = ["Fire TV (Silk)", "Chrome Desktop 131", "iPhone Safari 18"]; opts.set({ ua: u[(u.indexOf(o.ua) + 1) % u.length] }); }}>UA: {o.ua.split(" ")[0]}</Btn>
@@ -469,6 +651,17 @@ export default function Downloader() {
   useEffect(() => {
     if (params.view) setView(params.view as "browser");
   }, [nonce, params.view]);
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const prev = window.__onNativeDownload;
+    window.__onNativeDownload = (name, size, dlUrl) => {
+      recordCompletedDownload(name, size, dlUrl);
+      prev?.(name, size, dlUrl);
+    };
+    return () => {
+      window.__onNativeDownload = prev;
+    };
+  }, []);
   const currentDl = list.find((x) => x.id === selected) ?? list[0];
   useRemote(
     "menu",

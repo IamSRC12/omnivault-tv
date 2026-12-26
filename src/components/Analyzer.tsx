@@ -1,11 +1,29 @@
-import { useEffect, useState } from "react";
-import { ChevronRight, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import {
+  AppWindow,
+  Archive,
+  ChevronRight,
+  Database,
+  Eye,
+  File,
+  FileText,
+  Film,
+  Folder,
+  FolderOpen,
+  Image as ImageIcon,
+  Music,
+  Package,
+  Power,
+  Search,
+  Trash2,
+} from "lucide-react";
 import { Btn, Ltr, Modal, Screen, Seg } from "@/components/ui";
 import { dHashFromUrl, dHashOfSeed, hamming } from "@/lib/art";
-import { toast, ui } from "@/lib/store";
+import { go, toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
 import { children, filesUnder, get, pathString, resolveImageUrl, restore, sizeOf, trash, vfsStore, volumeStats, VNode } from "@/lib/vfs";
 import { ext, fmtDate, fmtSize, kindOf, sha256hex, synthBytes } from "@/lib/util";
+import { ApkInspector, apps, type AppInfo } from "@/tabs/Apps";
 
 interface Item { id: string; label: string; size: number; dir: boolean }
 interface Rect extends Item { x: number; y: number; w: number; h: number }
@@ -262,21 +280,436 @@ function Cleanup({ vol }: { vol: string }) {
   );
 }
 
+type ListFilter = "all" | "files" | "apps" | "caches";
+
+type StorageEntry =
+  | { key: string; type: "app"; name: string; size: number; app: AppInfo }
+  | { key: string; type: "node"; name: string; size: number; node: VNode; isCache: boolean; isApk: boolean };
+
+const isCacheNode = (n: VNode) => {
+  if (n.dir) return false;
+  const p = pathString(n.id).toLowerCase();
+  return /\.(tmp|cache|log|bak)$/i.test(n.name) || p.includes("/.cache/") || p.includes("/cache/");
+};
+
+function EntryIcon({ entry }: { entry: StorageEntry }) {
+  if (entry.type === "app") {
+    return (
+      <span className="flex h-[2.4rem] w-[2.4rem] shrink-0 items-center justify-center rounded-xl bg-accent/15 text-accent">
+        <AppWindow size={18} />
+      </span>
+    );
+  }
+  if (entry.node.dir) {
+    return (
+      <span className="flex h-[2.4rem] w-[2.4rem] shrink-0 items-center justify-center rounded-xl bg-fill text-accent">
+        <Folder size={18} />
+      </span>
+    );
+  }
+  const k = kindOf(entry.node.name);
+  const Icon =
+    k === "apk"
+      ? Package
+      : k === "video"
+        ? Film
+        : k === "audio"
+          ? Music
+          : k === "image"
+            ? ImageIcon
+            : k === "archive"
+              ? Archive
+              : k === "db"
+                ? Database
+                : k === "pdf" || k === "text"
+                  ? FileText
+                  : File;
+  return (
+    <span className={`flex h-[2.4rem] w-[2.4rem] shrink-0 items-center justify-center rounded-xl ${k === "apk" || entry.isCache ? "bg-accent/12 text-accent" : "bg-fill text-ink2"}`}>
+      <Icon size={18} />
+    </span>
+  );
+}
+
+function LargestItems({ vol }: { vol: string }) {
+  const vfsState = vfsStore.use();
+  const { list: appList } = apps.use();
+  const { units, dateFormat } = theme.use();
+  const [filter, setFilter] = useState<ListFilter>("all");
+  const [active, setActive] = useState<StorageEntry | null>(null);
+  const [preview, setPreview] = useState<VNode | null>(null);
+  const [inspectApp, setInspectApp] = useState<{ name: string; size: number; app?: AppInfo } | null>(null);
+
+  useEffect(() => {
+    setFilter("all");
+    setActive(null);
+  }, [vol]);
+
+  const { allEntries, topLevelBytes, appBytes } = useMemo(() => {
+    const topNodes = children(vol).filter((c) => c.id !== "trash" && c.parent !== "trash");
+    const topDirs = topNodes.filter((c) => c.dir);
+    const files = filesUnder(vol).filter((f) => f.id !== "trash" && f.parent !== "trash");
+
+    const nodeEntries: StorageEntry[] = [
+      ...topDirs.map((d) => ({
+        key: `dir:${d.id}`,
+        type: "node" as const,
+        name: d.name,
+        size: sizeOf(d.id),
+        node: d,
+        isCache: false,
+        isApk: false,
+      })),
+      ...files.map((f) => ({
+        key: `file:${f.id}`,
+        type: "node" as const,
+        name: f.name,
+        size: f.size,
+        node: f,
+        isCache: isCacheNode(f),
+        isApk: kindOf(f.name) === "apk",
+      })),
+    ];
+
+    const appEntries: StorageEntry[] =
+      vol === "internal"
+        ? appList.map((a) => ({
+            key: `app:${a.pkg}`,
+            type: "app" as const,
+            name: a.name,
+            size: a.size,
+            app: a,
+          }))
+        : [];
+
+    const combined = [...nodeEntries, ...appEntries].sort((a, b) => b.size - a.size || a.name.localeCompare(b.name));
+    const topBytes = topNodes.reduce((acc, n) => acc + sizeOf(n.id), 0);
+    const aBytes = appEntries.reduce((acc, a) => acc + a.size, 0);
+    return { allEntries: combined, topLevelBytes: topBytes, appBytes: aBytes };
+  }, [vol, appList, vfsState]);
+
+  const counts = useMemo(
+    () => ({
+      all: allEntries.length,
+      files: allEntries.filter((e) => e.type === "node").length,
+      apps: allEntries.filter((e) => e.type === "app").length,
+      caches: allEntries.filter((e) => e.type === "node" && (e.isCache || e.isApk)).length,
+    }),
+    [allEntries],
+  );
+
+  const shown = useMemo(() => {
+    if (filter === "files") return allEntries.filter((e) => e.type === "node");
+    if (filter === "apps") return allEntries.filter((e) => e.type === "app");
+    if (filter === "caches") return allEntries.filter((e) => e.type === "node" && (e.isCache || e.isApk));
+    return allEntries;
+  }, [allEntries, filter]);
+
+  const totalBytes = useMemo(() => {
+    if (filter === "all") return topLevelBytes + appBytes;
+    if (filter === "files") return topLevelBytes;
+    if (filter === "apps") return appBytes;
+    return shown.reduce((acc, e) => acc + e.size, 0);
+  }, [filter, topLevelBytes, appBytes, shown]);
+
+  const maxSize = Math.max(1, shown[0]?.size ?? 1);
+
+  const liveActive = useMemo<StorageEntry | null>(() => {
+    if (!active) return null;
+    if (active.type === "app") {
+      const a = appList.find((x) => x.pkg === active.app.pkg);
+      return a ? { ...active, app: a, size: a.size } : null;
+    }
+    const n = get(active.node.id);
+    if (!n || n.parent === "trash") return null;
+    return { ...active, node: n, size: n.dir ? sizeOf(n.id) : n.size };
+  }, [active, appList]);
+
+  const barColorFor = (e: StorageEntry) => {
+    if (e.type === "app") return "var(--accent)";
+    if (e.node.dir) return "color-mix(in srgb, var(--accent) 68%, var(--ink2))";
+    if (e.isCache || e.isApk) return "color-mix(in srgb, var(--accent) 82%, #d96b43)";
+    return "color-mix(in srgb, var(--accent) 44%, var(--ink2))";
+  };
+
+  const handleUninstallApp = (app: AppInfo) => {
+    apps.set((s) => ({ list: s.list.filter((a) => a.pkg !== app.pkg) }));
+    window.OmniVaultNative?.uninstallApp?.(app.pkg);
+    toast(`Uninstalled ${app.name}`);
+    setActive(null);
+  };
+
+  const handleToggleSystemApp = (app: AppInfo) => {
+    const nextDisabled = !app.disabled;
+    apps.set((s) => ({
+      list: s.list.map((a) => (a.pkg === app.pkg ? { ...a, disabled: nextDisabled } : a)),
+    }));
+    toast(`${app.name} ${nextDisabled ? "disabled" : "enabled"}${window.OmniVaultNative ? "" : " (system dialog simulated)"}`);
+  };
+
+  const handleDeleteNode = (node: VNode) => {
+    const id = node.id;
+    const label = node.name;
+    trash([id]);
+    setActive(null);
+    toast(`Moved ${label} to Recycle Bin`, [{ label: "Undo", run: () => restore(id) }]);
+  };
+
+  const handleShowInFiles = (node: VNode) => {
+    const parentId = node.parent && node.parent !== "trash" ? node.parent : vol;
+    setActive(null);
+    go("Files", { dir: parentId });
+  };
+
+  const canPreview = (node: VNode) => {
+    if (node.dir) return false;
+    const k = kindOf(node.name);
+    return k === "image" || k === "text" || node.text != null;
+  };
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col gap-2.5">
+      <div className="flex flex-wrap items-center gap-3">
+        <Seg
+          value={filter}
+          options={[
+            ["all", `All · ${counts.all}`],
+            ["files", `Files & Folders · ${counts.files}`],
+            ["apps", `Apps · ${counts.apps}`],
+            ["caches", `Caches & APKs · ${counts.caches}`],
+          ] as const}
+          onChange={setFilter}
+        />
+        <span className="flex-1" />
+        <span className="mono text-[0.88rem] text-ink2">
+          {shown.length} item{shown.length === 1 ? "" : "s"} · <span className="text-accent">{fmtSize(totalBytes, units)}</span>
+        </span>
+      </div>
+
+      <div className="card min-h-0 flex-1 space-y-1 overflow-auto p-2">
+        {shown.map((entry, i) => {
+          const pct = entry.size > 0 ? Math.max(2, (entry.size / maxSize) * 100) : 0;
+          return (
+            <button
+              key={entry.key}
+              type="button"
+              data-autofocus={i === 0 || undefined}
+              onClick={() => setActive(entry)}
+              className="f-row flex w-full items-center gap-3 rounded-xl px-3 py-2 text-start"
+            >
+              <EntryIcon entry={entry} />
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Ltr className="truncate text-[0.98rem] font-semibold">{entry.name}</Ltr>
+                  {entry.type === "app" && (
+                    <>
+                      <span className="rounded-full bg-fill px-1.5 py-px text-[0.68rem] font-medium text-ink2">App · v{entry.app.ver}</span>
+                      {entry.app.system && <span className="rounded-full border border-line px-1.5 py-px text-[0.68rem] text-muted">system</span>}
+                      {entry.app.sideload && <span className="rounded-full border border-accent/60 px-1.5 py-px text-[0.68rem] text-accent">sideload</span>}
+                      {entry.app.disabled && <span className="rounded-full bg-fill px-1.5 py-px text-[0.68rem] text-muted">disabled</span>}
+                    </>
+                  )}
+                  {entry.type === "node" && entry.node.dir && (
+                    <span className="rounded-full bg-fill px-1.5 py-px text-[0.68rem] text-ink2">Folder</span>
+                  )}
+                  {entry.type === "node" && entry.isApk && (
+                    <span className="rounded-full border border-accent/50 px-1.5 py-px text-[0.68rem] text-accent">APK</span>
+                  )}
+                  {entry.type === "node" && entry.isCache && !entry.isApk && (
+                    <span className="rounded-full bg-fill px-1.5 py-px text-[0.68rem] text-muted">Cache</span>
+                  )}
+                </div>
+                <div className="mt-0.5 flex items-center gap-3">
+                  <Ltr className="mono min-w-0 flex-1 truncate text-[0.76rem] text-muted">
+                    {entry.type === "app" ? entry.app.pkg : pathString(entry.node.id)}
+                  </Ltr>
+                </div>
+                <div className="mt-1.5 h-[0.34rem] w-full overflow-hidden rounded-full bg-fill" dir="ltr">
+                  <div
+                    className="h-full rounded-full"
+                    style={{ width: `${pct}%`, background: barColorFor(entry), transition: "width .2s ease-out" }}
+                  />
+                </div>
+              </div>
+              <div className="shrink-0 text-end">
+                <div className="mono text-[0.94rem] font-semibold">{fmtSize(entry.size, units)}</div>
+                <div className="mono text-[0.72rem] text-muted">
+                  {entry.type === "app" ? `${entry.app.perms.length} perms` : fmtDate(entry.node.mtime, dateFormat)}
+                </div>
+              </div>
+            </button>
+          );
+        })}
+        {!shown.length && (
+          <div className="p-8 text-center text-[0.95rem] text-muted">
+            {filter === "apps" && vol !== "internal"
+              ? "Installed apps live on Internal Storage."
+              : "No matching items on this volume."}
+          </div>
+        )}
+      </div>
+
+      {liveActive?.type === "app" && (
+        <Modal
+          title={liveActive.app.name}
+          sub={
+            <span className="flex flex-wrap items-center gap-2">
+              <Ltr className="mono">{liveActive.app.pkg}</Ltr>
+              {liveActive.app.system && <span className="rounded-full border border-line px-1.5 text-[0.7rem] text-muted">system</span>}
+              {liveActive.app.sideload && <span className="rounded-full border border-accent/60 px-1.5 text-[0.7rem] text-accent">sideload</span>}
+              {liveActive.app.disabled && <span className="rounded-full bg-fill px-1.5 text-[0.7rem]">disabled</span>}
+            </span>
+          }
+          onClose={() => setActive(null)}
+          width={560}
+          footer={
+            <>
+              <Btn onClick={() => { setActive(null); go("Apps"); }}>
+                <AppWindow size={14} /> Open Apps
+              </Btn>
+              <Btn onClick={() => setInspectApp({ name: liveActive.app.name, size: liveActive.app.size, app: liveActive.app })}>
+                <Search size={14} /> Inspect
+              </Btn>
+              {liveActive.app.system ? (
+                <Btn data-autofocus kind="solid" onClick={() => handleToggleSystemApp(liveActive.app)}>
+                  <Power size={14} /> {liveActive.app.disabled ? "Enable" : "Disable"}
+                </Btn>
+              ) : (
+                <Btn data-autofocus kind="solid" onClick={() => handleUninstallApp(liveActive.app)}>
+                  <Trash2 size={14} /> Uninstall
+                </Btn>
+              )}
+            </>
+          }
+        >
+          <div className="grid grid-cols-3 gap-2.5 text-[0.88rem]">
+            <div className="rounded-xl border border-line px-3 py-2.5">
+              <div className="text-[0.74rem] text-muted">Version</div>
+              <div className="mono mt-0.5 font-semibold">v{liveActive.app.ver}</div>
+            </div>
+            <div className="rounded-xl border border-line px-3 py-2.5">
+              <div className="text-[0.74rem] text-muted">Size</div>
+              <div className="mono mt-0.5 font-semibold text-accent">{fmtSize(liveActive.app.size, units)}</div>
+            </div>
+            <div className="rounded-xl border border-line px-3 py-2.5">
+              <div className="text-[0.74rem] text-muted">Permissions</div>
+              <div className="mono mt-0.5 font-semibold">{liveActive.app.perms.length}</div>
+            </div>
+          </div>
+          <div className="mt-3 max-h-[11rem] overflow-auto rounded-xl border border-line p-3">
+            {liveActive.app.perms.map((p) => (
+              <div key={p} className="mono truncate text-[0.8rem] leading-6 text-ink2" dir="ltr">
+                {p.replace("android.permission.", "")}
+              </div>
+            ))}
+          </div>
+        </Modal>
+      )}
+
+      {liveActive?.type === "node" && (
+        <Modal
+          title={liveActive.node.name}
+          sub={
+            <Ltr className="mono break-all text-[0.84rem]">{pathString(liveActive.node.id)}</Ltr>
+          }
+          onClose={() => setActive(null)}
+          width={560}
+          footer={
+            <>
+              {canPreview(liveActive.node) && (
+                <Btn onClick={() => setPreview(liveActive.node)}>
+                  <Eye size={14} /> Preview
+                </Btn>
+              )}
+              {liveActive.isApk && (
+                <Btn onClick={() => setInspectApp({ name: liveActive.node.name, size: liveActive.size })}>
+                  <Search size={14} /> Inspect
+                </Btn>
+              )}
+              <Btn onClick={() => handleShowInFiles(liveActive.node)}>
+                <FolderOpen size={14} /> Show in Files
+              </Btn>
+              <Btn data-autofocus kind="solid" onClick={() => handleDeleteNode(liveActive.node)}>
+                <Trash2 size={14} /> Delete
+              </Btn>
+            </>
+          }
+        >
+          <div className="grid grid-cols-3 gap-2.5 text-[0.88rem]">
+            <div className="rounded-xl border border-line px-3 py-2.5">
+              <div className="text-[0.74rem] text-muted">Type</div>
+              <div className="mt-0.5 font-semibold capitalize">
+                {liveActive.node.dir ? "Folder" : liveActive.isApk ? "APK" : liveActive.isCache ? "Cache" : kindOf(liveActive.node.name)}
+              </div>
+            </div>
+            <div className="rounded-xl border border-line px-3 py-2.5">
+              <div className="text-[0.74rem] text-muted">Size</div>
+              <div className="mono mt-0.5 font-semibold text-accent">{fmtSize(liveActive.size, units)}</div>
+            </div>
+            <div className="rounded-xl border border-line px-3 py-2.5">
+              <div className="text-[0.74rem] text-muted">Modified</div>
+              <div className="mono mt-0.5 font-semibold">{fmtDate(liveActive.node.mtime, dateFormat)}</div>
+            </div>
+          </div>
+          {liveActive.node.dir && (
+            <div className="mt-3 text-[0.84rem] text-muted">
+              Contains {filesUnder(liveActive.node.id).length} file{filesUnder(liveActive.node.id).length === 1 ? "" : "s"}. Deleting moves the folder to the Recycle Bin.
+            </div>
+          )}
+        </Modal>
+      )}
+
+      {preview && (
+        <Modal title={preview.name} sub={<Ltr>{pathString(preview.id)}</Ltr>} onClose={() => setPreview(null)} width={560}>
+          {kindOf(preview.name) === "image" ? (
+            <PreviewImage node={preview} />
+          ) : (
+            <div className="mono text-[0.9rem]">
+              {kindOf(preview.name)} · {fmtSize(sizeOf(preview.id), units)} · .{ext(preview.name)}
+              {preview.text ? (
+                <pre className="mt-2 max-h-[16rem] overflow-auto whitespace-pre-wrap rounded-xl border border-line p-3 text-ink2">
+                  {preview.text.slice(0, 1200)}
+                </pre>
+              ) : (
+                <div className="mt-2 text-muted">No inline text payload available for this sample file.</div>
+              )}
+            </div>
+          )}
+        </Modal>
+      )}
+
+      {inspectApp && (
+        <Modal
+          title={inspectApp.name}
+          sub={inspectApp.app ? <Ltr>{inspectApp.app.pkg}</Ltr> : "APK package"}
+          onClose={() => setInspectApp(null)}
+          width={820}
+        >
+          <div className="h-[27rem]">
+            <ApkInspector name={inspectApp.name} size={inspectApp.size} app={inspectApp.app} />
+          </div>
+        </Modal>
+      )}
+    </div>
+  );
+}
+
 export function AnalyzerBody({ initial }: { initial: string }) {
   const [vol, setVol] = useState(initial);
-  const [tab, setTab] = useState<"map" | "clean">("map");
+  const [tab, setTab] = useState<"list" | "map" | "clean">("list");
   const { ejected } = vfsStore.use();
   const { units } = theme.use();
-  const s = volumeStats(vol as "internal");
+  const activeVol = ejected && vol === "usb" ? "internal" : vol;
+  const s = volumeStats(activeVol as "internal");
   return (
     <div className="flex h-full min-h-0 flex-col gap-2.5">
       <div className="flex flex-wrap items-center gap-3">
-        <Seg value={vol} options={ejected ? [["internal", "Internal"]] : [["internal", "Internal"], ["usb", "USB Drive"]]} onChange={setVol} />
-        <Seg value={tab} options={[["map", "Disk Map"], ["clean", "Clean-up Buckets"]]} onChange={setTab} />
+        <Seg value={activeVol} options={ejected ? [["internal", "Internal"]] : [["internal", "Internal"], ["usb", "USB Drive"]]} onChange={setVol} />
+        <Seg value={tab} options={[["list", "Largest Items"], ["map", "Disk Map"], ["clean", "Clean-up Buckets"]]} onChange={setTab} />
         <span className="flex-1" />
         <span className="mono text-[0.92rem] text-ink2">{fmtSize(s.used, units)} used · {fmtSize(s.free, units)} free of {fmtSize(s.total, units)}</span>
       </div>
-      {tab === "map" ? <Treemap vol={vol} /> : <Cleanup key={vol} vol={vol} />}
+      {tab === "list" ? <LargestItems vol={activeVol} /> : tab === "map" ? <Treemap vol={activeVol} /> : <Cleanup key={activeVol} vol={activeVol} />}
       <div className="text-[0.78rem] text-muted">No fake “RAM boost”. Android manages memory; OmniVault only shows real files and lets you inspect them before deleting.</div>
     </div>
   );

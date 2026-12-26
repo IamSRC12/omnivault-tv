@@ -3,6 +3,7 @@ import {
   AudioLines,
   Bookmark,
   Captions,
+  Check,
   Crop,
   FastForward,
   Gauge,
@@ -13,13 +14,17 @@ import {
   Play,
   Repeat,
   Rewind,
+  RotateCcw,
+  SlidersHorizontal,
+  Upload,
   Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { Btn, Layer } from "@/components/ui";
 import { hash32, rng } from "@/lib/art";
-import { useRemote } from "@/lib/dpad";
-import { toast, ui } from "@/lib/store";
+import { focusFirst, useRemote } from "@/lib/dpad";
+import { go, load, save, toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
 import { children, get } from "@/lib/vfs";
 import { fmtTime } from "@/lib/util";
@@ -32,10 +37,38 @@ interface Cue {
   text: string;
 }
 
+interface AudioTrack {
+  id: string;
+  label: string;
+  language: string;
+  codec?: string;
+  channels?: string;
+  disabled?: boolean;
+}
+
+interface SubTrack {
+  id: string;
+  label: string;
+  short: string;
+  format?: "SRT" | "VTT" | "ASS" | "SUB";
+  kind: "off" | "demo" | "sidecar" | "user";
+  demoLang?: "en" | "es" | "ass";
+  cues?: Cue[];
+  sourceName?: string;
+}
+
+type SubSize = "Small" | "Normal" | "Large" | "Huge";
+type SubColor = "White" | "Amber" | "Yellow";
+
 export function parseSubs(src: string): Cue[] {
-  const t = (s: string) => s.trim().replace(",", ".").split(":").reduce((acc, p) => acc * 60 + parseFloat(p), 0);
-  if (/^Dialogue:/m.test(src)) {
-    return src
+  const clean = src.replace(/^\uFEFF/, "").replace(/\r/g, "");
+  const t = (s: string) => {
+    const parts = s.trim().replace(",", ".").split(":").map(parseFloat);
+    if (parts.some((n) => Number.isNaN(n))) return NaN;
+    return parts.reduce((acc, p) => acc * 60 + p, 0);
+  };
+  if (/^Dialogue:/m.test(clean)) {
+    return clean
       .split("\n")
       .filter((l) => l.startsWith("Dialogue:"))
       .map((l) => {
@@ -43,19 +76,41 @@ export function parseSubs(src: string): Cue[] {
         return {
           a: t(p[1]),
           b: t(p[2]),
-          text: p.slice(9).join(",").replace(/\{[^}]*\}/g, "").replace(/\\N/g, "\n"),
+          text: p.slice(9).join(",").replace(/\{[^}]*\}/g, "").replace(/\\[Nn]/g, "\n"),
         };
-      });
+      })
+      .filter((c) => !Number.isNaN(c.a) && !Number.isNaN(c.b) && c.text.trim().length > 0);
   }
-  return src
-    .replace(/\r/g, "")
+  const microLines = clean.split("\n").filter((l) => /^\{\d+\}\{\d+\}/.test(l.trim()));
+  if (microLines.length > 0 && !clean.includes("-->")) {
+    const fps = 23.976;
+    return microLines
+      .map((l) => {
+        const m = l.trim().match(/^\{(\d+)\}\{(\d+)\}(.*)$/);
+        if (!m) return null;
+        return {
+          a: parseInt(m[1], 10) / fps,
+          b: parseInt(m[2], 10) / fps,
+          text: m[3].replace(/\|/g, "\n").replace(/\{[^}]*\}/g, "").trim(),
+        };
+      })
+      .filter((c): c is Cue => !!c && c.text.length > 0);
+  }
+  return clean
     .split("\n\n")
     .flatMap((block) => {
       const lines = block.split("\n");
       const i = lines.findIndex((l) => l.includes("-->"));
       if (i < 0) return [];
-      const [a, b] = lines[i].split("-->");
-      return [{ a: t(a), b: t(b.trim().split(" ")[0]), text: lines.slice(i + 1).join("\n").replace(/<[^>]+>/g, "") }];
+      const [aStr, bStr] = lines[i].split("-->");
+      const a = t(aStr);
+      const b = t(bStr.trim().split(" ")[0]);
+      const text = lines
+        .slice(i + 1)
+        .join("\n")
+        .replace(/<[^>]+>/g, "")
+        .trim();
+      return !Number.isNaN(a) && !Number.isNaN(b) && text ? [{ a, b, text }] : [];
     });
 }
 
@@ -80,12 +135,52 @@ const DEMO_LINES: Record<string, string[]> = {
   ],
 };
 
+const AUDIO_TRACKS: AudioTrack[] = [
+  { id: "en-atmos", label: "English · Atmos 7.1", language: "English", codec: "Atmos", channels: "7.1" },
+  { id: "en-stereo", label: "English · Stereo", language: "English", codec: "AAC", channels: "Stereo" },
+  { id: "es-eac3", label: "Español · EAC3 5.1", language: "Español", codec: "EAC3", channels: "5.1" },
+  { id: "commentary", label: "Commentary · Stereo", language: "Commentary", codec: "AAC", channels: "Stereo" },
+  { id: "off", label: "Disable audio track", language: "Off", disabled: true },
+];
+
+const BASE_SUB_TRACKS: SubTrack[] = [
+  { id: "off", label: "Disable", short: "Off", kind: "off" },
+  { id: "en-srt", label: "English · SRT", short: "English · SRT", format: "SRT", kind: "demo", demoLang: "en" },
+  { id: "es-vtt", label: "Español · VTT", short: "Español · VTT", format: "VTT", kind: "demo", demoLang: "es" },
+  { id: "signs-ass", label: "Signs · ASS", short: "Signs · ASS", format: "ASS", kind: "demo", demoLang: "ass" },
+];
+
+const SUB_SIZE_OPTIONS: SubSize[] = ["Small", "Normal", "Large", "Huge"];
+const SUB_SIZE_CSS: Record<SubSize, string> = {
+  Small: "1.3rem",
+  Normal: "1.75rem",
+  Large: "2.2rem",
+  Huge: "2.75rem",
+};
+
+const SUB_COLOR_OPTIONS: SubColor[] = ["White", "Amber", "Yellow"];
+const SUB_COLOR_HEX: Record<SubColor, string> = {
+  White: "#FFFFFF",
+  Amber: "#E5A952",
+  Yellow: "#FDE047",
+};
+
 const ASPECTS = ["Fit", "Fill/Crop", "16:9", "4:3", "2.39:1", "1:1"] as const;
 const SPEEDS = [0.25, 0.5, 1, 1.25, 1.5, 2, 4];
 const VOLS = [100, 125, 150, 200, 50];
-const AUDIO = ["English · Atmos 7.1", "English · Stereo", "Commentary · Stereo"];
-const SUBS = ["Off", "English · SRT", "Español · VTT", "Signs · ASS"];
 const cycle = <T,>(arr: readonly T[], v: T) => arr[(arr.indexOf(v) + 1) % arr.length];
+
+function detectSubFormat(name: string): "SRT" | "VTT" | "ASS" | "SUB" {
+  const ext = name.split(".").pop()?.toLowerCase();
+  if (ext === "vtt") return "VTT";
+  if (ext === "ass" || ext === "ssa") return "ASS";
+  if (ext === "sub") return "SUB";
+  return "SRT";
+}
+
+function fmtDelay(ms: number) {
+  return `${ms > 0 ? "+" : ""}${ms} ms`;
+}
 
 /** Smooth 60fps offline Canvas cinema stream with starfield/horizon parallax, color grading, and live timecode. */
 function CinemaCanvas({
@@ -94,14 +189,14 @@ function CinemaCanvas({
   dur,
   playing,
   title,
-  track,
+  trackLabel,
 }: {
   seed: string;
   time: number;
   dur: number;
   playing: boolean;
   title: string;
-  track: string;
+  trackLabel: string;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const timeRef = useRef(time);
@@ -155,7 +250,7 @@ function CinemaCanvas({
 
       // Drifting layered starfield parallax
       for (const s of stars) {
-        const px = ((s.x + (t * 0.0022 * s.z)) % 1.0) * w;
+        const px = ((s.x + t * 0.0022 * s.z) % 1.0) * w;
         const py = s.y * h + Math.sin(t * 0.18 + s.x * 12) * 2.5 * s.z;
         const twinkle = 0.65 + 0.35 * Math.sin(t * 1.4 * s.z + s.x * 50);
         ctx.fillStyle = `rgba(255,248,232,${s.alpha * twinkle})`;
@@ -228,7 +323,7 @@ function CinemaCanvas({
       ctx.textAlign = "right";
       ctx.fillText(`OFFLINE CINEMA · 4K HDR · ${tc}`, w - 28, 30);
       ctx.textAlign = "left";
-      ctx.fillText(`${title.toUpperCase()} · ${playingRef.current ? "PLAY" : "PAUSED"} · ${track.split(" · ")[0]}`, 28, 30);
+      ctx.fillText(`${title.toUpperCase()} · ${playingRef.current ? "PLAY" : "PAUSED"} · ${trackLabel}`, 28, 30);
 
       // Thin progress indicator line along bottom edge
       ctx.fillStyle = "rgba(255,255,255,0.08)";
@@ -241,30 +336,35 @@ function CinemaCanvas({
 
     raf = window.requestAnimationFrame(draw);
     return () => window.cancelAnimationFrame(raf);
-  }, [palette, stars, title, track, dur]);
+  }, [palette, stars, title, trackLabel, dur]);
 
   return <canvas ref={ref} width={1280} height={720} className="h-full w-full object-cover" />;
 }
 
-/** Real Web Audio ambient cinema soundtrack for offline demo videos (respects volume boost & global volume). */
-function useCinemaAudio(active: boolean, playing: boolean, volPct: number, seed: string) {
+/** Real Web Audio ambient cinema soundtrack for offline demo videos (respects volume boost, global volume, mute, & positive delay). */
+function useCinemaAudio(active: boolean, playing: boolean, muted: boolean, volPct: number, delayMs: number, seed: string) {
   const globalVol = ui.use().volume;
   const ctxRef = useRef<AudioContext | null>(null);
   const gainRef = useRef<GainNode | null>(null);
+  const delayRef = useRef<DelayNode | null>(null);
 
   useEffect(() => {
     if (!active) return;
     let timer: number | null = null;
     try {
       const c = new AudioContext();
+      const d = c.createDelay(5);
+      d.delayTime.value = 0;
       const g = c.createGain();
       const lp = c.createBiquadFilter();
       lp.type = "lowpass";
       lp.frequency.value = 520;
       g.gain.value = 0.0001;
-      lp.connect(g);
+      lp.connect(d);
+      d.connect(g);
       g.connect(c.destination);
       ctxRef.current = c;
+      delayRef.current = d;
       gainRef.current = g;
 
       const baseNote = 55 * Math.pow(2, (hash32(seed) % 5) / 12);
@@ -297,6 +397,7 @@ function useCinemaAudio(active: boolean, playing: boolean, volPct: number, seed:
         });
         c.close().catch(() => {});
         ctxRef.current = null;
+        delayRef.current = null;
         gainRef.current = null;
       };
     } catch {
@@ -307,11 +408,145 @@ function useCinemaAudio(active: boolean, playing: boolean, volPct: number, seed:
   useEffect(() => {
     const c = ctxRef.current;
     const g = gainRef.current;
+    const d = delayRef.current;
     if (!c || !g) return;
-    if (playing) c.resume().catch(() => {});
-    const target = playing ? (globalVol / 100) * (volPct / 100) * 0.32 : 0.0001;
+    if (playing && !muted) c.resume().catch(() => {});
+    if (d) d.delayTime.setTargetAtTime(Math.max(0, Math.min(5, delayMs / 1000)), c.currentTime, 0.04);
+    const target = playing && !muted ? (globalVol / 100) * (volPct / 100) * 0.32 : 0.0001;
     g.gain.setTargetAtTime(target, c.currentTime, 0.08);
-  }, [playing, volPct, globalVol]);
+  }, [playing, muted, volPct, delayMs, globalVol]);
+}
+
+/** Focused VLC-style translucent dark dialog scoped to intercept D-pad & Escape without closing the player. */
+function VlcDialog({
+  title,
+  subtitle,
+  onClose,
+  children,
+}: {
+  title: string;
+  subtitle?: string;
+  onClose: () => void;
+  children: React.ReactNode;
+}) {
+  const panelRef = useRef<HTMLDivElement>(null);
+
+  useRemote("back", onClose, true);
+  useRemote("menu", onClose, true);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      if (panelRef.current) focusFirst(panelRef.current);
+    }, 24);
+    return () => window.clearTimeout(t);
+  }, []);
+
+  return (
+    <div
+      data-scope
+      className="pointer-events-auto absolute inset-0 z-50 flex items-end justify-center bg-black/55 p-[2rem] pb-[3.2rem] backdrop-blur-[2px] md:items-center md:pb-[2rem]"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={title}
+        className="rise flex max-h-[82vh] w-[35rem] max-w-full flex-col overflow-hidden rounded-[1.25rem] border border-white/15 bg-[#0b0d12]/92 text-white shadow-[0_24px_70px_rgba(0,0,0,0.75)] backdrop-blur-xl"
+      >
+        <div className="flex items-start justify-between gap-4 border-b border-white/10 px-[1.5rem] pt-[1.2rem] pb-[0.95rem]">
+          <div className="min-w-0">
+            <h2 className="truncate text-[1.28rem] font-bold tracking-tight text-white">{title}</h2>
+            {subtitle && <p className="mt-0.5 truncate text-[0.84rem] text-white/55">{subtitle}</p>}
+          </div>
+          <Btn sm onClick={onClose} aria-label={`Close ${title}`}>
+            <X size={14} /> Close
+          </Btn>
+        </div>
+        <div className="min-h-0 flex-1 overflow-y-auto px-[1.1rem] py-[0.85rem]">{children}</div>
+      </div>
+    </div>
+  );
+}
+
+function RadioRow({
+  selected,
+  primary,
+  meta,
+  badge,
+  onSelect,
+}: {
+  selected: boolean;
+  primary: string;
+  meta?: string;
+  badge?: string;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      role="radio"
+      aria-checked={selected}
+      data-autofocus={selected || undefined}
+      onClick={onSelect}
+      className={`f-row flex w-full items-center gap-3 rounded-xl px-3.5 py-2.5 text-start transition-colors ${
+        selected ? "bg-[#E5A952]/14 text-white" : "text-white/85 hover:bg-white/[0.06]"
+      }`}
+    >
+      <span
+        className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-full border-2 transition-colors ${
+          selected ? "border-[#E5A952] bg-[#E5A952]" : "border-white/35 bg-transparent"
+        }`}
+      >
+        {selected && <Check size={12} strokeWidth={3} className="text-[#090A0D]" />}
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="block truncate text-[1rem] font-semibold">{primary}</span>
+        {meta && <span className="block truncate text-[0.8rem] text-white/50">{meta}</span>}
+      </span>
+      {badge && (
+        <span
+          className={`mono shrink-0 rounded-md px-2 py-0.5 text-[0.72rem] font-semibold tracking-wide ${
+            selected ? "bg-[#E5A952]/25 text-[#E5A952]" : "bg-white/10 text-white/65"
+          }`}
+        >
+          {badge}
+        </span>
+      )}
+    </button>
+  );
+}
+
+function DelayControl({
+  label,
+  valueMs,
+  onChange,
+}: {
+  label: string;
+  valueMs: number;
+  onChange: (next: number) => void;
+}) {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5">
+      <div className="min-w-0">
+        <div className="text-[0.86rem] font-semibold text-white/90">{label}</div>
+        <div className="mono text-[0.82rem] text-[#E5A952]">{fmtDelay(valueMs)}</div>
+      </div>
+      <div className="flex items-center gap-1.5">
+        <Btn sm onClick={() => onChange(valueMs - 50)} aria-label={`Decrease ${label} by 50ms`}>
+          −50ms
+        </Btn>
+        <Btn sm onClick={() => onChange(valueMs + 50)} aria-label={`Increase ${label} by 50ms`}>
+          +50ms
+        </Btn>
+        <Btn sm disabled={valueMs === 0} onClick={() => onChange(0)} aria-label={`Reset ${label}`}>
+          <RotateCcw size={13} /> Reset
+        </Btn>
+      </div>
+    </div>
+  );
 }
 
 export function VideoPlayer() {
@@ -329,6 +564,10 @@ function Player({ id }: { id: string }) {
   const saved = resume.get().pos[id];
   const init = startAt ?? (saved && saved.p < saved.d - 5 ? saved.p : 0);
   const video = useRef<HTMLVideoElement>(null);
+  const audioBtnRef = useRef<HTMLButtonElement>(null);
+  const subBtnRef = useRef<HTMLButtonElement>(null);
+  const subInputRef = useRef<HTMLInputElement>(null);
+
   const [time, setTime] = useState(init);
   const [dur, setDur] = useState(src ? 0 : (saved?.d ?? (id === "interstellar" ? 8880 : 5400)));
   const [playing, setPlaying] = useState(true);
@@ -336,17 +575,48 @@ function Player({ id }: { id: string }) {
   const [aspect, setAspect] = useState<(typeof ASPECTS)[number]>("Fit");
   const [speed, setSpeed] = useState(1);
   const [vol, setVol] = useState(100);
-  const [track, setTrack] = useState(AUDIO[0]);
-  const [sub, setSub] = useState(SUBS[1]);
-  const [offset, setOffset] = useState(0);
+  const [audioTrackId, setAudioTrackId] = useState(AUDIO_TRACKS[0].id);
+  const [audioDelay, setAudioDelay] = useState(0);
+  const [subTrackId, setSubTrackId] = useState(BASE_SUB_TRACKS[1].id);
+  const [subDelay, setSubDelay] = useState(0);
+  const [subSize, setSubSize] = useState<SubSize>(() => load<SubSize>("ov.subSize", "Normal"));
+  const [subColor, setSubColor] = useState<SubColor>(() => load<SubColor>("ov.subColor", "White"));
+  const [dialog, setDialog] = useState<"audio" | "subs" | null>(null);
+  const [sidecarSubs, setSidecarSubs] = useState<SubTrack[]>([]);
+  const [userSubs, setUserSubs] = useState<SubTrack[]>([]);
   const [ab, setAb] = useState<{ a?: number; b?: number }>({});
   const marks = resume.use().marks[id] ?? [];
   const idle = useRef<number>(0);
   const gain = useRef<GainNode | null>(null);
+  const delayNode = useRef<DelayNode | null>(null);
+  const audioCtx = useRef<AudioContext | null>(null);
   const root = useRef<HTMLDivElement>(null);
   const [error, setError] = useState(false);
 
-  useCinemaAudio(!src, playing, vol, node.artSeed ?? node.name);
+  const audioTrack = useMemo(
+    () => AUDIO_TRACKS.find((t) => t.id === audioTrackId) ?? AUDIO_TRACKS[0],
+    [audioTrackId],
+  );
+  const audioMuted = !!audioTrack.disabled;
+
+  const allSubTracks = useMemo(
+    () => [...BASE_SUB_TRACKS, ...sidecarSubs, ...userSubs],
+    [sidecarSubs, userSubs],
+  );
+  const activeSub = useMemo(
+    () => allSubTracks.find((t) => t.id === subTrackId) ?? BASE_SUB_TRACKS[0],
+    [allSubTracks, subTrackId],
+  );
+
+  useEffect(() => {
+    save("ov.subSize", subSize);
+  }, [subSize]);
+
+  useEffect(() => {
+    save("ov.subColor", subColor);
+  }, [subColor]);
+
+  useCinemaAudio(!src, playing, audioMuted, vol, audioDelay, node.artSeed ?? node.name);
 
   useEffect(() => {
     return () => {
@@ -354,18 +624,75 @@ function Player({ id }: { id: string }) {
     };
   }, [src]);
 
+  useEffect(() => {
+    return () => {
+      audioCtx.current?.close().catch(() => {});
+      audioCtx.current = null;
+      gain.current = null;
+      delayNode.current = null;
+    };
+  }, []);
+
   const fileSubs = useMemo(() => {
     const stem = node.name.replace(/\.[^.]+$/, "");
     return children(node.parent ?? "").filter(
-      (c) => ["srt", "vtt", "ass"].some((e) => c.name.endsWith("." + e)) && c.name.startsWith(stem),
+      (c) => ["srt", "vtt", "ass", "sub"].some((e) => c.name.toLowerCase().endsWith("." + e)) && c.name.startsWith(stem),
     );
   }, [node.name, node.parent]);
 
-  const [dropped, setDropped] = useState<Cue[] | null>(null);
   useEffect(() => {
-    const f = fileSubs.find((c) => c.blob);
-    f?.blob?.text().then((t) => setDropped(parseSubs(t)));
+    let cancelled = false;
+    const loadSidecars = async () => {
+      const loaded: SubTrack[] = [];
+      for (const f of fileSubs) {
+        if (!f.blob) continue;
+        try {
+          const text = await f.blob.text();
+          const cues = parseSubs(text);
+          const format = detectSubFormat(f.name);
+          loaded.push({
+            id: `sidecar:${f.id}`,
+            label: `${f.name}`,
+            short: format,
+            format,
+            kind: "sidecar",
+            cues,
+            sourceName: f.name,
+          });
+        } catch {
+          /* ignore unreadable sidecar */
+        }
+      }
+      if (!cancelled) setSidecarSubs(loaded);
+    };
+    void loadSidecars();
+    return () => {
+      cancelled = true;
+    };
   }, [fileSubs]);
+
+  const handleLoadSubFile = async (file: File) => {
+    try {
+      const text = await file.text();
+      const cues = parseSubs(text);
+      const format = detectSubFormat(file.name);
+      const trackId = `user:${file.name}:${Date.now()}`;
+      const entry: SubTrack = {
+        id: trackId,
+        label: file.name,
+        short: file.name.length > 20 ? `${format} · ${file.name.slice(0, 14)}…` : file.name,
+        format,
+        kind: "user",
+        cues,
+        sourceName: file.name,
+      };
+      setUserSubs((prev) => [...prev, entry]);
+      setSubTrackId(trackId);
+      toast(`Loaded ${file.name} (${cues.length} cues)`);
+    } catch {
+      toast(`Could not parse subtitle file: ${file.name}`);
+    }
+  };
 
   const seek = (t: number) => {
     const v = Math.max(0, Math.min(t, dur || 0));
@@ -407,24 +734,53 @@ function Player({ id }: { id: string }) {
   useEffect(() => {
     const v = video.current;
     if (!v) return;
+    v.muted = audioMuted;
     const eff = (globalVol / 100) * (vol / 100);
     v.volume = Math.min(1, eff);
-    if (eff > 1 && node.blob && !gain.current) {
+    if ((eff > 1 || audioDelay > 0) && node.blob && !gain.current) {
       try {
         const c = new AudioContext();
-        gain.current = c.createGain();
-        c.createMediaElementSource(v).connect(gain.current).connect(c.destination);
+        const d = c.createDelay(5);
+        const g = c.createGain();
+        c.createMediaElementSource(v).connect(d).connect(g).connect(c.destination);
+        audioCtx.current = c;
+        delayNode.current = d;
+        gain.current = g;
       } catch {
         /* ignore */
       }
     }
-    if (gain.current) gain.current.gain.value = Math.max(1, eff);
-  }, [vol, globalVol, node.blob]);
+    if (delayNode.current && audioCtx.current) {
+      delayNode.current.delayTime.setTargetAtTime(Math.max(0, Math.min(5, audioDelay / 1000)), audioCtx.current.currentTime, 0.04);
+    }
+    if (gain.current) gain.current.gain.value = audioMuted ? 0 : Math.max(1, eff);
+  }, [vol, globalVol, audioMuted, audioDelay, node.blob]);
 
   const wake = () => {
     setOsd(true);
     clearTimeout(idle.current);
-    idle.current = window.setTimeout(() => setOsd(false), 7000);
+    if (!dialog) {
+      idle.current = window.setTimeout(() => setOsd(false), 7000);
+    }
+  };
+
+  useEffect(() => {
+    if (!full) return;
+    if (dialog) {
+      setOsd(true);
+      clearTimeout(idle.current);
+    } else {
+      clearTimeout(idle.current);
+      idle.current = window.setTimeout(() => setOsd(false), 7000);
+    }
+  }, [dialog, full]);
+
+  const closeDialog = (which: "audio" | "subs") => {
+    setDialog(null);
+    window.setTimeout(() => {
+      const target = which === "audio" ? audioBtnRef.current : subBtnRef.current;
+      target?.focus({ preventScroll: true });
+    }, 24);
   };
 
   const opener = useRef(document.activeElement as HTMLElement | null);
@@ -440,7 +796,10 @@ function Player({ id }: { id: string }) {
   useEffect(() => () => void restore(), []);
 
   useEffect(() => {
-    if (!full) return;
+    if (!full) {
+      setDialog(null);
+      return;
+    }
     wake();
     const t = setTimeout(() => root.current?.querySelector<HTMLElement>("[data-seek]")?.focus(), 60);
     return () => {
@@ -454,7 +813,7 @@ function Player({ id }: { id: string }) {
   useEffect(() => {
     if (!full) return;
     const h = (e: KeyboardEvent) => {
-      if (!osd && (e.key.startsWith("Arrow") || e.key === "Enter")) {
+      if (!osd && !dialog && (e.key.startsWith("Arrow") || e.key === "Enter")) {
         e.preventDefault();
         e.stopPropagation();
       }
@@ -462,16 +821,17 @@ function Player({ id }: { id: string }) {
     };
     window.addEventListener("keydown", h, true);
     return () => window.removeEventListener("keydown", h, true);
-  }, [full, osd]);
+  }, [full, osd, dialog]);
 
-  useRemote("back", () => closeVideo(), full);
-  useRemote("play", () => setPlaying((x) => !x), full);
-  useRemote("menu", () => player.set({ mode: "pip" }), full);
-  useRemote("rew", () => seek(timeRef.current - 10), full);
-  useRemote("ff", () => seek(timeRef.current + 10), full);
+  // Only allow player-level back/menu when no track dialog is open
+  useRemote("back", () => closeVideo(), full && !dialog);
+  useRemote("play", () => setPlaying((x) => !x), full && !dialog);
+  useRemote("menu", () => player.set({ mode: "pip" }), full && !dialog);
+  useRemote("rew", () => seek(timeRef.current - 10), full && !dialog);
+  useRemote("ff", () => seek(timeRef.current + 10), full && !dialog);
 
-  const cueTime = time + offset / 1000;
-  const loopT = cueTime % 24;
+  const cueTime = time + subDelay / 1000;
+  const loopT = ((cueTime % 24) + 24) % 24;
   const demo = (lang: string) => {
     const slots = [
       [1, 5],
@@ -483,11 +843,13 @@ function Player({ id }: { id: string }) {
     return i >= 0 ? DEMO_LINES[lang][i] : "";
   };
   const subText =
-    sub === "Off"
+    activeSub.kind === "off"
       ? ""
-      : dropped
-        ? (dropped.find((c) => cueTime >= c.a && cueTime <= c.b)?.text ?? "")
-        : demo(sub.includes("SRT") ? "en" : sub.includes("VTT") ? "es" : "ass");
+      : activeSub.cues
+        ? (activeSub.cues.find((c) => cueTime >= c.a && cueTime <= c.b)?.text ?? "")
+        : activeSub.demoLang
+          ? demo(activeSub.demoLang)
+          : "";
 
   const ratio = aspect === "16:9" ? 16 / 9 : aspect === "4:3" ? 4 / 3 : aspect === "2.39:1" ? 2.39 : aspect === "1:1" ? 1 : 0;
   const fit = aspect === "Fit" ? (src ? "contain" : "cover") : "cover";
@@ -516,18 +878,27 @@ function Player({ id }: { id: string }) {
       dur={dur}
       playing={playing}
       title={node.name.replace(/\.[^.]+$/, "")}
-      track={track}
+      trackLabel={audioMuted ? "AUDIO OFF" : audioTrack.language}
     />
   );
 
   const pct = dur ? (time / dur) * 100 : 0;
+  const subStyle: React.CSSProperties = {
+    fontSize: SUB_SIZE_CSS[subSize],
+    color: SUB_COLOR_HEX[subColor],
+    ...(activeSub.format === "ASS"
+      ? { textShadow: "0 0 3px #000,0 0 3px #000,0 2px 6px rgba(0,0,0,.9)", letterSpacing: ".06em" }
+      : activeSub.format === "VTT"
+        ? { background: "rgba(0,0,0,.74)", borderRadius: 8 }
+        : { textShadow: "0 2px 6px #000,0 0 2px #000" }),
+  };
 
   return (
     <Layer>
       <div
         ref={root}
         data-scope={full || undefined}
-        data-osd-hidden={full && !osd ? "true" : undefined}
+        data-osd-hidden={full && !osd && !dialog ? "true" : undefined}
         className={
           full
             ? "pointer-events-auto absolute inset-0 z-30 bg-black text-white"
@@ -536,6 +907,17 @@ function Player({ id }: { id: string }) {
         onMouseMove={full ? wake : undefined}
         dir="ltr"
       >
+        <input
+          ref={subInputRef}
+          type="file"
+          hidden
+          accept=".srt,.vtt,.ass,.sub"
+          onChange={(e) => {
+            const f = e.target.files?.[0];
+            if (f) void handleLoadSubFile(f);
+            e.target.value = "";
+          }}
+        />
         <div className="absolute inset-0 flex items-center justify-center overflow-hidden">
           <div
             style={
@@ -556,17 +938,8 @@ function Player({ id }: { id: string }) {
           </div>
         )}
         {subText && full && (
-          <div className="pointer-events-none absolute inset-x-0 text-center" style={{ bottom: osd ? "13.5rem" : "4rem" }}>
-            <span
-              className="inline-block whitespace-pre-line px-3 py-1 text-[1.75rem] font-semibold"
-              style={
-                sub.includes("ASS")
-                  ? { color: "var(--accent)", textShadow: "0 0 3px #000,0 0 3px #000", letterSpacing: ".08em" }
-                  : sub.includes("VTT")
-                    ? { background: "rgba(0,0,0,.72)", borderRadius: 8 }
-                    : { textShadow: "0 2px 6px #000,0 0 2px #000" }
-              }
-            >
+          <div className="pointer-events-none absolute inset-x-0 z-10 text-center" style={{ bottom: osd ? "13.5rem" : "4rem" }}>
+            <span className="inline-block max-w-[82%] whitespace-pre-line px-3 py-1 font-semibold leading-snug" style={subStyle}>
               {subText}
             </span>
           </div>
@@ -580,7 +953,10 @@ function Player({ id }: { id: string }) {
               <div>
                 <div className="text-[1.7rem] font-bold">{node.name.replace(/\.[^.]+$/, "")}</div>
                 <div className="mt-1 text-[0.95rem] text-white/65">
-                  {src ? "Local video file" : "100% offline cinema stream (Canvas + Web Audio)"} · {track}
+                  {src ? "Local video file" : "100% offline cinema stream (Canvas + Web Audio)"} ·{" "}
+                  {audioMuted ? "Audio disabled" : audioTrack.label}
+                  {audioDelay !== 0 && ` · Audio ${fmtDelay(audioDelay)}`}
+                  {subDelay !== 0 && activeSub.kind !== "off" && ` · Sub ${fmtDelay(subDelay)}`}
                   {speed !== 1 && ` · ${speed}×`}
                 </div>
               </div>
@@ -647,28 +1023,27 @@ function Player({ id }: { id: string }) {
                 <Btn onClick={() => seek(time + 30)} aria-label="Forward 30 seconds">
                   30 <FastForward size={15} />
                 </Btn>
-                <Btn sm onClick={() => setTrack(cycle(AUDIO, track))}>
-                  <AudioLines size={14} /> {track.split(" · ")[1]}
-                </Btn>
-                <Btn
-                  sm
-                  onClick={() => {
-                    setDropped(null);
-                    setSub(cycle(SUBS, sub));
-                  }}
+                <button
+                  ref={audioBtnRef}
+                  type="button"
+                  className={`btn sm${dialog === "audio" || audioMuted ? " on" : ""}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={dialog === "audio"}
+                  onClick={() => setDialog("audio")}
                 >
-                  <Captions size={14} /> {sub}
-                </Btn>
-                <Btn sm onClick={() => setOffset(offset - 50)}>
-                  Sub −50
-                </Btn>
-                <span className="mono text-[0.85rem] text-white/70">
-                  {offset > 0 ? "+" : ""}
-                  {offset}ms
-                </span>
-                <Btn sm onClick={() => setOffset(offset + 50)}>
-                  +50
-                </Btn>
+                  {audioMuted ? <VolumeX size={14} /> : <AudioLines size={14} />}
+                  {audioMuted ? "Audio Off" : (audioTrack.label.split(" · ")[1] ?? audioTrack.label)}
+                </button>
+                <button
+                  ref={subBtnRef}
+                  type="button"
+                  className={`btn sm${dialog === "subs" || activeSub.kind !== "off" ? " on" : ""}`}
+                  aria-haspopup="dialog"
+                  aria-expanded={dialog === "subs"}
+                  onClick={() => setDialog("subs")}
+                >
+                  <Captions size={14} /> {activeSub.short}
+                </button>
               </div>
               <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
                 <Btn sm onClick={() => setAspect(cycle(ASPECTS, aspect))}>
@@ -725,6 +1100,147 @@ function Player({ id }: { id: string }) {
               <Minimize2 size={13} />
             </Btn>
           </div>
+        )}
+
+        {full && dialog === "audio" && (
+          <VlcDialog
+            title="Audio track"
+            subtitle="Select language, codec, delay, or jump to equalizer"
+            onClose={() => closeDialog("audio")}
+          >
+            <div role="radiogroup" aria-label="Audio tracks" className="space-y-0.5">
+              {AUDIO_TRACKS.map((t) => (
+                <RadioRow
+                  key={t.id}
+                  selected={audioTrackId === t.id}
+                  primary={t.label}
+                  meta={t.disabled ? "Mute video audio output" : `${t.language} · ${t.codec} · ${t.channels}`}
+                  badge={t.disabled ? "OFF" : t.channels}
+                  onSelect={() => {
+                    setAudioTrackId(t.id);
+                    toast(t.disabled ? "Audio track disabled" : `Audio: ${t.label}`);
+                    closeDialog("audio");
+                  }}
+                />
+              ))}
+            </div>
+
+            <div className="mt-3 space-y-2 border-t border-white/10 pt-3">
+              <DelayControl label="Audio delay" valueMs={audioDelay} onChange={setAudioDelay} />
+
+              <button
+                type="button"
+                onClick={() => {
+                  setDialog(null);
+                  player.set({ mode: "pip" });
+                  go("Media", { view: "music", panel: "Equalizer" });
+                  toast("Opened Media → Equalizer");
+                }}
+                className="f-row flex w-full items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-2.5 text-start text-white/90 hover:bg-white/[0.08]"
+              >
+                <span className="flex items-center gap-2.5">
+                  <SlidersHorizontal size={16} className="text-[#E5A952]" />
+                  <span>
+                    <span className="block text-[0.92rem] font-semibold">Equalizer</span>
+                    <span className="block text-[0.78rem] text-white/50">Jump to Media → Equalizer (continues in PiP)</span>
+                  </span>
+                </span>
+                <span className="mono text-[0.74rem] text-[#E5A952]">Open →</span>
+              </button>
+            </div>
+          </VlcDialog>
+        )}
+
+        {full && dialog === "subs" && (
+          <VlcDialog
+            title="Subtitles"
+            subtitle="Choose subtitle track, load file, adjust timing & style"
+            onClose={() => closeDialog("subs")}
+          >
+            <div role="radiogroup" aria-label="Subtitle tracks" className="space-y-0.5">
+              {allSubTracks.map((t) => {
+                const meta =
+                  t.kind === "off"
+                    ? "Hide subtitles"
+                    : t.kind === "user"
+                      ? `Loaded file · ${t.cues?.length ?? 0} cues`
+                      : t.kind === "sidecar"
+                        ? `Sidecar file · ${t.cues?.length ?? 0} cues`
+                        : `Built-in demo track`;
+                return (
+                  <RadioRow
+                    key={t.id}
+                    selected={subTrackId === t.id}
+                    primary={t.label}
+                    meta={meta}
+                    badge={t.format ?? "OFF"}
+                    onSelect={() => {
+                      setSubTrackId(t.id);
+                      toast(t.kind === "off" ? "Subtitles disabled" : `Subtitles: ${t.label}`);
+                      closeDialog("subs");
+                    }}
+                  />
+                );
+              })}
+            </div>
+
+            <div className="mt-3 space-y-2.5 border-t border-white/10 pt-3">
+              <button
+                type="button"
+                onClick={() => subInputRef.current?.click()}
+                className="f-row flex w-full items-center justify-between gap-3 rounded-xl border border-dashed border-[#E5A952]/45 bg-[#E5A952]/[0.07] px-3.5 py-2.5 text-start text-white hover:bg-[#E5A952]/[0.14]"
+              >
+                <span className="flex items-center gap-2.5">
+                  <Upload size={16} className="text-[#E5A952]" />
+                  <span>
+                    <span className="block text-[0.92rem] font-semibold">Select subtitle file…</span>
+                    <span className="block text-[0.78rem] text-white/55">Load .SRT, .VTT, .ASS, or .SUB from device</span>
+                  </span>
+                </span>
+                <span className="mono text-[0.72rem] text-[#E5A952]">Browse</span>
+              </button>
+
+              <DelayControl label="Subtitle delay" valueMs={subDelay} onChange={setSubDelay} />
+
+              <div className="rounded-xl border border-white/10 bg-white/[0.04] px-3.5 py-3">
+                <div className="mb-2 flex items-center justify-between gap-2">
+                  <span className="text-[0.86rem] font-semibold text-white/90">Subtitle appearance</span>
+                  <span
+                    className="rounded bg-black/70 px-2 py-0.5 font-semibold"
+                    style={{
+                      color: SUB_COLOR_HEX[subColor],
+                      fontSize:
+                        subSize === "Small" ? "0.78rem" : subSize === "Normal" ? "0.9rem" : subSize === "Large" ? "1.02rem" : "1.14rem",
+                    }}
+                  >
+                    Sample Abc
+                  </span>
+                </div>
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="w-12 text-[0.78rem] text-white/55">Size</span>
+                    {SUB_SIZE_OPTIONS.map((sz) => (
+                      <Btn key={sz} sm kind={subSize === sz ? "solid" : undefined} onClick={() => setSubSize(sz)}>
+                        {sz}
+                      </Btn>
+                    ))}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="w-12 text-[0.78rem] text-white/55">Color</span>
+                    {SUB_COLOR_OPTIONS.map((c) => (
+                      <Btn key={c} sm kind={subColor === c ? "solid" : undefined} onClick={() => setSubColor(c)}>
+                        <span
+                          className="h-2.5 w-2.5 rounded-full border border-black/30"
+                          style={{ backgroundColor: SUB_COLOR_HEX[c] }}
+                        />
+                        {c}
+                      </Btn>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </VlcDialog>
         )}
       </div>
     </Layer>

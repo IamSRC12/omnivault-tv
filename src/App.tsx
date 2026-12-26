@@ -15,9 +15,10 @@ import {
   overlayOpen,
   useRemote,
 } from "@/lib/dpad";
-import { go, TABS, ui } from "@/lib/store";
+import { go, TABS, toast, ui } from "@/lib/store";
 import { cssVars, theme } from "@/lib/theme";
-import { get, ingestFiles } from "@/lib/vfs";
+import { ensureCloudMount, get, ingestFiles, loadCloudDir } from "@/lib/vfs";
+import { getCloudDisplayName, OAUTH_META, parseOAuthCallback, saveOAuthToken, type OAuthProvider } from "@/lib/cloud";
 import { kindOf } from "@/lib/util";
 import { Viewer } from "@/files/viewers";
 import { JobsPanel } from "@/files/jobs";
@@ -116,6 +117,90 @@ export default function App() {
       window.removeEventListener("pointerdown", handlePointerDown);
       window.removeEventListener("blur", cancelPendingHold);
       document.removeEventListener("visibilitychange", vis);
+    };
+  }, []);
+
+  // OAuth 2.0 callback handler (popup postMessage + native loopback bridge)
+  useEffect(() => {
+    const completeOAuth = async (provider: OAuthProvider, accessToken?: string, expiresIn?: number, code?: string, error?: string) => {
+      const label = OAUTH_META[provider]?.label ?? getCloudDisplayName(provider);
+      if (error) {
+        toast(`${label} sign-in cancelled or failed: ${error}`);
+        return;
+      }
+      if (!accessToken) {
+        if (code) {
+          toast(`${label} returned an authorization code — configure your OAuth app to allow implicit access tokens in this browser-only client.`);
+        }
+        return;
+      }
+      saveOAuthToken(provider, accessToken, expiresIn);
+      const mountId = ensureCloudMount({
+        cloudProvider: provider,
+        cloudId: `oauth:${provider}`,
+        name: `${label} (Live)`,
+        rootPath: provider === "dropbox" ? "" : "root",
+      });
+      toast(`${label} connected — loading files…`);
+      window.dispatchEvent(new CustomEvent("omnivault-oauth-done", { detail: { provider, mountId } }));
+      go("Files", { dir: mountId });
+      try {
+        await loadCloudDir(mountId);
+      } catch (err) {
+        toast(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    };
+
+    // Detect if this window itself is the OAuth redirect popup
+    const cb = parseOAuthCallback(window.location);
+    if (cb) {
+      if (window.opener && window.opener !== window) {
+        try {
+          window.opener.postMessage(
+            {
+              type: "omnivault-oauth",
+              provider: cb.provider,
+              accessToken: cb.accessToken,
+              expiresIn: cb.expiresIn,
+              code: cb.code,
+              error: cb.error,
+            },
+            window.location.origin,
+          );
+          window.close();
+          return;
+        } catch {
+          /* fall through to same-window completion */
+        }
+      }
+      window.history.replaceState({}, "", window.location.pathname);
+      void completeOAuth(cb.provider, cb.accessToken, cb.expiresIn, cb.code, cb.error);
+    }
+
+    const onMessage = (e: MessageEvent) => {
+      if (e.origin !== window.location.origin) return;
+      const d = e.data as {
+        type?: string;
+        provider?: string;
+        accessToken?: string;
+        expiresIn?: number;
+        code?: string;
+        error?: string;
+      } | null;
+      if (!d || d.type !== "omnivault-oauth") return;
+      if (d.provider !== "gdrive" && d.provider !== "onedrive" && d.provider !== "dropbox") return;
+      void completeOAuth(d.provider, d.accessToken, d.expiresIn, d.code, d.error);
+    };
+
+    window.addEventListener("message", onMessage);
+    window.__onNativeOAuth = (provider: string, accessToken: string) => {
+      if (provider === "gdrive" || provider === "onedrive" || provider === "dropbox") {
+        void completeOAuth(provider, accessToken);
+      }
+    };
+    return () => {
+      window.removeEventListener("message", onMessage);
+      delete window.__onNativeOAuth;
     };
   }, []);
 

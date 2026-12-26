@@ -8,11 +8,11 @@ $ErrorActionPreference = "Stop"
 $AndroidDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot   = Split-Path -Parent $AndroidDir
 $AppDir     = Join-Path $AndroidDir "app\src\main"
+$JavaDir    = Join-Path $AppDir "java"
 $AssetsDir  = Join-Path $AppDir "assets"
 $BuildDir   = Join-Path $AndroidDir "app\build\manual"
 $ResDir     = Join-Path $AppDir "res"
 $Manifest   = Join-Path $AppDir "AndroidManifest.xml"
-$JavaSrc    = Join-Path $AppDir "java\app\omnivault\tv\MainActivity.java"
 $DistHtml   = Join-Path $RepoRoot "dist\index.html"
 $OutApk     = Join-Path $RepoRoot "OmniVault-TV.apk"
 
@@ -69,10 +69,12 @@ $BaseApk = Join-Path $BuildDir "base.apk"
     (Join-Path $CompiledRes "resources.zip")
 if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
 
-Write-Host "[4/6] Compiling Java sources (JDK 17 -> bytecode 11) and dexing with d8..."
-$RJava = Get-ChildItem -Recurse -Filter "R.java" $GenDir | Select-Object -ExpandProperty FullName
-$JavaFiles = @($JavaSrc) + @($RJava)
-& javac --release 11 -encoding UTF-8 -classpath $AndroidJar -d $ClassesDir $JavaFiles
+Write-Host "[4/6] Compiling all Java sources (JDK 17 -> bytecode 11) and dexing with d8..."
+$AppJavaFiles = Get-ChildItem -Recurse -Filter "*.java" $JavaDir | Select-Object -ExpandProperty FullName
+$RJavaFiles   = Get-ChildItem -Recurse -Filter "R.java" $GenDir | Select-Object -ExpandProperty FullName
+$JavaFiles    = @($AppJavaFiles) + @($RJavaFiles)
+Write-Host ("      Sources: " + (($JavaFiles | ForEach-Object { Split-Path -Leaf $_ }) -join ", "))
+& javac --release 11 -encoding UTF-8 -Xlint:unchecked -classpath $AndroidJar -d $ClassesDir $JavaFiles
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
 $ClassFiles = Get-ChildItem -Recurse -Filter "*.class" $ClassesDir | Select-Object -ExpandProperty FullName
@@ -114,7 +116,7 @@ if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
 
 $Aapt = Join-Path $BuildTools "aapt.exe"
 if (Test-Path $Aapt) {
-    & $Aapt dump badging $OutApk | Select-Object -First 25
+    & $Aapt dump badging $OutApk | Select-Object -First 30
 }
 
 $fi = Get-Item $OutApk

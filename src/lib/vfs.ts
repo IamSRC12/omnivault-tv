@@ -1,5 +1,6 @@
 import { BlobReader, BlobWriter, ZipReader, configure } from "@zip.js/zip.js";
 import { artUrl } from "./art";
+import { downloadCloudFile, listCloudFolder, type CloudEntry, type CloudProvider } from "./cloud";
 import { createStore, toast } from "./store";
 import { ext, makePdf, synthBytes } from "./util";
 
@@ -30,6 +31,13 @@ export interface VNode {
   missingPart?: string;
   /** Marks demo video titles rendered by the offline Canvas cinema engine. */
   demoVideo?: boolean;
+  /** Real cloud VFS backing metadata. */
+  cloudId?: string;
+  cloudPath?: string;
+  cloudHref?: string;
+  cloudProvider?: CloudProvider;
+  cloudLoaded?: boolean;
+  cloudBadge?: "Live" | "Demo";
 }
 
 /** 100% offline deterministic procedural artwork helper. */
@@ -231,10 +239,10 @@ function seed() {
   ] }, null);
 
   build({ id: "cloud", n: "Cloud Drives", k: [
-    { n: "Google Drive", k: [{ n: "Shared Drives", k: [{ n: "Team Roadmap.pdf", text: makePdf([["Team Roadmap", "Q1: Dual pane polish", "Q2: Cloud reconnect"]]) }] }, { n: "scan_receipt.jpg", s: 1.1 * MB, artSeed: "starlit_snow", artVariant: 0 }] },
-    { n: "OneDrive", k: [{ n: "budget.csv", text: "item,cost\nUSB drive,18\nHDMI cable,9\n" }] },
-    { n: "Dropbox", k: [{ n: "shared_album", k: [{ n: "stars.jpg", s: 2 * MB, artSeed: "zermatt_stars", artVariant: 0 }] }] },
-    { n: "Nextcloud", k: [{ n: "todo.md", text: "- [ ] Back up TV\n- [x] Install player\n" }] },
+    { n: "Google Drive", cloudBadge: "Demo", k: [{ n: "Shared Drives", k: [{ n: "Team Roadmap.pdf", text: makePdf([["Team Roadmap", "Q1: Dual pane polish", "Q2: Cloud reconnect"]]) }] }, { n: "scan_receipt.jpg", s: 1.1 * MB, artSeed: "starlit_snow", artVariant: 0 }] },
+    { n: "OneDrive", cloudBadge: "Demo", k: [{ n: "budget.csv", text: "item,cost\nUSB drive,18\nHDMI cable,9\n" }] },
+    { n: "Dropbox", cloudBadge: "Demo", k: [{ n: "shared_album", k: [{ n: "stars.jpg", s: 2 * MB, artSeed: "zermatt_stars", artVariant: 0 }] }] },
+    { n: "Nextcloud", cloudBadge: "Demo", k: [{ n: "todo.md", text: "- [ ] Back up TV\n- [x] Install player\n" }] },
   ] }, null);
 
   build({ id: "archives", n: "Archives", k: [
@@ -379,6 +387,7 @@ export function isWritable(dir: string) {
 export async function getBlob(n: VNode): Promise<Blob> {
   if (n.blob) return n.blob;
   if (n.load) return n.load();
+  if (n.cloudProvider && n.cloudId && !n.dir) return fetchCloudFileBlob(n.id);
   if (n.text != null) return new Blob([n.text]);
   if (n.artSeed) {
     const dataUrl = artUrl(n.artSeed, n.artVariant ?? 0, 960, 540);
@@ -388,6 +397,109 @@ export async function getBlob(n: VNode): Promise<Blob> {
 }
 export async function getText(n: VNode) {
   return n.text ?? (await (await getBlob(n)).text());
+}
+
+/* ---------- Live Cloud VFS Mounts ---------- */
+
+const cloudInflight = new Map<string, Promise<Blob>>();
+
+export function findCloudMount(cloudId: string): VNode | undefined {
+  return children("cloud").find((n) => n.cloudId === cloudId && n.cloudBadge === "Live");
+}
+
+export function mountCloudEntries(
+  parentId: string,
+  opts: { cloudProvider: CloudProvider; cloudId: string },
+  entries: CloudEntry[],
+) {
+  // Replace existing children of this live directory cleanly
+  for (const c of children(parentId)) {
+    destroy(c.id);
+  }
+  for (const e of entries) {
+    add(parentId, {
+      name: e.name,
+      dir: e.dir,
+      size: e.size,
+      mtime: e.mtime,
+      cloudProvider: opts.cloudProvider,
+      cloudId: opts.cloudId,
+      cloudPath: e.path,
+      cloudHref: e.href,
+      cloudLoaded: e.dir ? false : true,
+      cloudBadge: "Live",
+    });
+  }
+  update(parentId, { cloudLoaded: true, mtime: Date.now() });
+}
+
+export function ensureCloudMount(opts: {
+  cloudProvider: CloudProvider;
+  cloudId: string;
+  name: string;
+  rootPath?: string;
+  rootHref?: string;
+  entries?: CloudEntry[];
+}): string {
+  const existing = findCloudMount(opts.cloudId);
+  const id =
+    existing?.id ??
+    add("cloud", {
+      name: opts.name,
+      dir: true,
+      cloudProvider: opts.cloudProvider,
+      cloudId: opts.cloudId,
+      cloudPath: opts.rootPath ?? (opts.cloudProvider === "dropbox" ? "" : opts.cloudProvider === "webdav" ? "" : "root"),
+      cloudHref: opts.rootHref ?? "",
+      cloudLoaded: false,
+      cloudBadge: "Live",
+    });
+  if (existing && existing.name !== opts.name) {
+    update(id, { name: opts.name });
+  }
+  if (opts.entries) {
+    mountCloudEntries(id, { cloudProvider: opts.cloudProvider, cloudId: opts.cloudId }, opts.entries);
+  }
+  return id;
+}
+
+export function removeCloudMount(cloudId: string) {
+  const existing = findCloudMount(cloudId);
+  if (existing) destroy(existing.id);
+}
+
+export async function loadCloudDir(id: string): Promise<boolean> {
+  const n = nodes.get(id);
+  if (!n || !n.dir || !n.cloudProvider || !n.cloudId) return false;
+  const target = n.cloudProvider === "webdav" ? (n.cloudHref || n.cloudPath || "") : (n.cloudPath ?? "");
+  const entries = await listCloudFolder(n.cloudProvider, n.cloudId, target);
+  mountCloudEntries(id, { cloudProvider: n.cloudProvider, cloudId: n.cloudId }, entries);
+  return true;
+}
+
+export async function fetchCloudFileBlob(id: string): Promise<Blob> {
+  const n = nodes.get(id);
+  if (!n) throw new Error("File not found.");
+  if (n.blob) return n.blob;
+  if (!n.cloudProvider || !n.cloudId) {
+    throw new Error("Node is not backed by a live cloud provider.");
+  }
+  const existing = cloudInflight.get(id);
+  if (existing) return existing;
+  const target = n.cloudProvider === "webdav" ? (n.cloudHref || n.cloudPath || "") : (n.cloudPath || n.cloudHref || "");
+  const p = downloadCloudFile(n.cloudProvider, n.cloudId, target)
+    .then((raw) => {
+      const mime = raw.type || MIME[ext(n.name)] || "";
+      const blob = mime && !raw.type ? new Blob([raw], { type: mime }) : raw;
+      const isZip = /\.zip$/i.test(n.name);
+      update(id, { blob, size: blob.size || n.size, mtime: Date.now(), ...(isZip ? { archive: true } : {}) });
+      return blob;
+    })
+    .finally(() => {
+      cloudInflight.delete(id);
+    });
+  cloudInflight.set(id, p);
+  return p;
 }
 
 /** Mount a real ZIP file's entries as child folders, with a `..` traversal guard. */

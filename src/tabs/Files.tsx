@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent as RPE } from "react";
 import { argon2idAsync } from "@noble/hashes/argon2.js";
 import { gcm } from "@noble/ciphers/aes.js";
 import {
-  Archive, ArchiveRestore, AppWindow, Check, ClipboardPaste, Cloud, Columns2, Copy, CornerLeftUp, Database, EyeOff, File, FileText, Film, Folder, FolderInput, FolderPlus, HardDrive, Image, Info, Lock, MoreHorizontal, Music, Network, Package, PencilLine, Plus, RotateCcw, Rows2, Search as SearchIcon, Send, Shield, SquareTerminal, Trash2, Upload, Usb, X, Eye, ListChecks, Regex,
+  Archive, ArchiveRestore, AppWindow, Check, ClipboardPaste, Cloud, Columns2, Copy, CornerLeftUp, Database, EyeOff, File, FileText, Film, Folder, FolderInput, FolderPlus, HardDrive, Image, Info, Lock, MoreHorizontal, Music, Network, Package, PencilLine, Plus, RefreshCw, RotateCcw, Rows2, Search as SearchIcon, Send, Shield, SquareTerminal, Trash2, Upload, Usb, X, Eye, ListChecks, Regex,
 } from "lucide-react";
 import { ActionMenu, Btn, Ltr, PinPad, Seg } from "@/components/ui";
 import { overlayOpen, useRemote } from "@/lib/dpad";
@@ -10,6 +10,7 @@ import { createStore, go, toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
 import * as vfs from "@/lib/vfs";
 import { VNode } from "@/lib/vfs";
+import { getCloudDisplayName } from "@/lib/cloud";
 import { fmtDate, fmtSize, kindOf, toHex } from "@/lib/util";
 import { openItem, quickLook } from "@/media/engine";
 import { startJob } from "@/files/jobs";
@@ -36,6 +37,7 @@ export const files = createStore({
   clip: null as null | { op: "copy" | "move"; ids: string[] },
   autoLock: 60,
   privacy: false,
+  cloudLoading: "" as string,
 });
 
 const dirOf = (i: number) => {
@@ -43,9 +45,28 @@ const dirOf = (i: number) => {
   const id = p.tabs[p.active];
   return vfs.get(id) ? id : "internal";
 };
+
+function fetchCloudFolder(dir: string, force = false) {
+  const n = vfs.get(dir);
+  if (!n || !n.dir || !n.cloudProvider || !n.cloudId) return;
+  if (!force && n.cloudLoaded) return;
+  const label = getCloudDisplayName(n.cloudProvider);
+  files.set({ cloudLoading: dir });
+  vfs
+    .loadCloudDir(dir)
+    .catch((err) => {
+      toast(`${label}: ${err instanceof Error ? err.message : String(err)}`);
+    })
+    .finally(() => {
+      if (files.get().cloudLoading === dir) files.set({ cloudLoading: "" });
+    });
+}
+
 function setDir(i: number, dir: string) {
   files.set((s) => ({ panes: s.panes.map((p, k) => (k === i ? { ...p, tabs: p.tabs.map((t, n) => (n === p.active ? dir : t)) } : p)), selection: [], cursor: "", focusPane: i }));
-  if (vfs.get(dir)?.archive) vfs.mountZip(dir).then((ok) => !ok && toast("Password protected — use Extract to unlock"));
+  const target = vfs.get(dir);
+  if (target?.archive) vfs.mountZip(dir).then((ok) => !ok && toast("Password protected — use Extract to unlock"));
+  if (target?.cloudProvider && target.dir && !target.cloudLoaded) fetchCloudFolder(dir);
 }
 
 function listing(dir: string): VNode[] {
@@ -141,6 +162,7 @@ function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode;
         e.preventDefault();
         e.stopPropagation();
         if (n.archive) vfs.mountZip(n.id);
+        if (n.cloudProvider && n.dir && !n.cloudLoaded) fetchCloudFolder(n.id);
         files.set((st) => ({ expanded: [...st.expanded, n.id] }));
       }
     } else if (e.key === "ArrowLeft") {
@@ -182,13 +204,18 @@ function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode;
     </span>
   );
   const dot = fresh && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" title="New in the last 24 hours" />;
-  const size = n.dir ? `${vfs.children(n.id).length} items` : fmtSize(n.size, t.units);
+  const cloudTag = n.parent === "cloud" && n.cloudBadge && (
+    <span className={`shrink-0 rounded-full px-2 py-0.5 text-[0.68rem] font-semibold uppercase tracking-wide ${n.cloudBadge === "Live" ? "bg-emerald-500/20 text-emerald-300" : "bg-fill text-muted"}`}>
+      {n.cloudBadge}
+    </span>
+  );
+  const size = n.dir ? (n.cloudProvider && !n.cloudLoaded ? "Cloud" : `${vfs.children(n.id).length} items`) : fmtSize(n.size, t.units);
 
   if (view === "Grid")
     return (
       <button {...props} className={`f-card card flex h-[7.4rem] flex-col items-center justify-center gap-1.5 px-2 ${sel ? "!border-accent" : ""}`}>
         {kindOf(n.name) === "image" ? <GridThumb n={n} /> : check}
-        <span className="flex w-full items-center justify-center gap-1.5"><Ltr className="truncate text-[0.9rem] font-semibold">{n.name}</Ltr>{dot}</span>
+        <span className="flex w-full items-center justify-center gap-1.5"><Ltr className="truncate text-[0.9rem] font-semibold">{n.name}</Ltr>{cloudTag}{dot}</span>
         <span className="mono text-[0.75rem] text-muted">{size}</span>
       </button>
     );
@@ -199,6 +226,7 @@ function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode;
       <span className="min-w-0 flex-1">
         <span className="flex items-center gap-2">
           <Ltr className={`truncate font-semibold ${view === "Large" ? "text-[1.14rem]" : "text-[0.96rem]"} ${n.traversal ? "line-through opacity-60" : ""}`}>{n.name}</Ltr>
+          {cloudTag}
           {dot}
         </span>
         {view === "Large" && <span className="block text-[0.86rem] text-muted">{size} · {fmtDate(n.mtime, t.dateFormat)}</span>}
@@ -303,7 +331,13 @@ function Pane({ idx, onOpen }: { idx: number; onOpen: (pane: number, n: VNode, s
                   </div>
                 ))}
           </div>
-          {!list.length && <div className="py-10 text-center text-[0.93rem] text-muted">This folder is empty</div>}
+          {!list.length && (
+            <div className="py-10 text-center text-[0.93rem] text-muted">
+              {s.cloudLoading === dir
+                ? `Loading live files from ${getCloudDisplayName(vfs.get(dir)?.cloudProvider ?? "webdav")}…`
+                : "This folder is empty"}
+            </div>
+          )}
         </div>
       )}
     </section>
@@ -369,6 +403,7 @@ export default function Files() {
     if (files.get().views[dirOf(pane)] === "Tree" || (!files.get().views[dirOf(pane)] && files.get().view === "Tree")) {
       if (n.dir || n.archive) {
         if (n.archive) vfs.mountZip(n.id);
+        if (n.cloudProvider && n.dir && !n.cloudLoaded) fetchCloudFolder(n.id);
         files.set((st) => ({ expanded: st.expanded.includes(n.id) ? st.expanded.filter((x) => x !== n.id) : [...st.expanded, n.id] }));
         return;
       }
@@ -378,6 +413,23 @@ export default function Files() {
       return void focusRow(pane);
     }
     if (/\.\d{3}$/.test(n.name)) return setDlg({ t: "extract", ids: [n.id] });
+    if (!n.blob && n.cloudProvider && n.cloudId) {
+      const label = getCloudDisplayName(n.cloudProvider);
+      toast(`Downloading ${n.name} from ${label}…`);
+      void vfs
+        .fetchCloudFileBlob(n.id)
+        .then(() => {
+          const freshNode = vfs.get(n.id);
+          if (freshNode?.archive) {
+            setDir(pane, n.id);
+            focusRow(pane);
+          } else {
+            openItem(n.id, siblings);
+          }
+        })
+        .catch((err) => toast(`${label} download failed: ${err instanceof Error ? err.message : String(err)}`));
+      return;
+    }
     openItem(n.id, siblings);
   };
 
@@ -452,7 +504,17 @@ export default function Files() {
       if (!row) return el?.click();
       const n = vfs.get(row)!;
       if (n.dir) return void setDlg({ t: "props", ids: [row] });
-      quickLook(row, listing(n.parent!).filter((x) => !x.dir).map((x) => x.id));
+      const sib = listing(n.parent!).filter((x) => !x.dir).map((x) => x.id);
+      if (!n.blob && n.cloudProvider && n.cloudId) {
+        const label = getCloudDisplayName(n.cloudProvider);
+        toast(`Fetching ${n.name} from ${label}…`);
+        void vfs
+          .fetchCloudFileBlob(n.id)
+          .then(() => quickLook(row, sib))
+          .catch((err) => toast(`${label}: ${err instanceof Error ? err.message : String(err)}`));
+        return;
+      }
+      quickLook(row, sib);
     },
     isActive,
   );
@@ -516,6 +578,11 @@ export default function Files() {
           </>
         )}
         <Btn sm onClick={() => setDlg({ t: "search", ids: [] })}><SearchIcon size={13} /> Search</Btn>
+        {vfs.get(dir)?.cloudProvider && vfs.get(dir)?.dir && (
+          <Btn sm onClick={() => fetchCloudFolder(dir, true)} title="Refresh live cloud directory">
+            <RefreshCw size={13} className={s.cloudLoading === dir ? "animate-spin" : ""} /> Refresh
+          </Btn>
+        )}
         <Btn sm onClick={() => importInput.current?.click()}><Upload size={13} /> Import Local File</Btn>
         <input
           ref={importInput}
