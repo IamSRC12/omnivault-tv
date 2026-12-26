@@ -2,7 +2,7 @@ import { useEffect, useRef, useState, type PointerEvent as RPE } from "react";
 import { argon2idAsync } from "@noble/hashes/argon2.js";
 import { gcm } from "@noble/ciphers/aes.js";
 import {
-  Archive, ArchiveRestore, AppWindow, Check, ClipboardPaste, Cloud, Columns2, Copy, CornerLeftUp, Database, EyeOff, File, FileText, Film, Folder, FolderInput, FolderPlus, HardDrive, Image, Info, Lock, MoreHorizontal, Music, Network, Package, PencilLine, Plus, RefreshCw, RotateCcw, Rows2, Search as SearchIcon, Send, Shield, SquareTerminal, Trash2, Upload, Usb, X, Eye, ListChecks, Regex,
+  Archive, ArchiveRestore, AppWindow, Check, ClipboardPaste, Cloud, Columns2, Copy, CornerLeftUp, Database, EyeOff, File, FileText, Film, Folder, FolderInput, FolderPlus, HardDrive, Image, Info, Lock, MoreHorizontal, Music, Network, Package, PencilLine, Plus, RefreshCw, RotateCcw, Rows2, Search as SearchIcon, Send, Shield, SquareTerminal, Trash2, Usb, X, Eye, ListChecks, Regex,
 } from "lucide-react";
 import { ActionMenu, Btn, Ltr, PinPad, Seg } from "@/components/ui";
 import { overlayOpen, useRemote } from "@/lib/dpad";
@@ -32,6 +32,7 @@ export const files = createStore({
   desc: false,
   foldersFirst: true,
   selection: [] as string[],
+  selectMode: false,
   cursor: "" as string,
   expanded: [] as string[],
   clip: null as null | { op: "copy" | "move"; ids: string[] },
@@ -39,6 +40,8 @@ export const files = createStore({
   privacy: false,
   cloudLoading: "" as string,
 });
+
+let liveCursor = "";
 
 const dirOf = (i: number) => {
   const p = files.get().panes[i];
@@ -65,6 +68,7 @@ function fetchCloudFolder(dir: string, force = false) {
 function setDir(i: number, dir: string) {
   files.set((s) => ({ panes: s.panes.map((p, k) => (k === i ? { ...p, tabs: p.tabs.map((t, n) => (n === p.active ? dir : t)) } : p)), selection: [], cursor: "", focusPane: i }));
   const target = vfs.get(dir);
+  if (target?.realPath && !target.realLoaded) vfs.loadNativeDir(dir);
   if (target?.archive) vfs.mountZip(dir).then((ok) => !ok && toast("Password protected — use Extract to unlock"));
   if (target?.cloudProvider && target.dir && !target.cloudLoaded) fetchCloudFolder(dir);
 }
@@ -185,8 +189,21 @@ function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode;
     "data-row": n.id,
     "data-pane": pane,
     "data-autofocus": autofocus || undefined,
-    onClick: () => onOpen(n, siblings),
-    onFocus: () => files.set({ cursor: n.id, focusPane: pane }),
+    onClick: () => {
+      if (s.selectMode) {
+        files.set({
+          selection: sel ? s.selection.filter((x) => x !== n.id) : [...s.selection, n.id],
+          focusPane: pane,
+          cursor: n.id,
+        });
+        return;
+      }
+      onOpen(n, siblings);
+    },
+    onFocus: () => {
+      liveCursor = n.id;
+      if (files.get().focusPane !== pane) files.set({ focusPane: pane });
+    },
     onKeyDown: onTreeKey,
   };
   const check = (
@@ -209,7 +226,8 @@ function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode;
       {n.cloudBadge}
     </span>
   );
-  const size = n.dir ? (n.cloudProvider && !n.cloudLoaded ? "Cloud" : `${vfs.children(n.id).length} items`) : fmtSize(n.size, t.units);
+  const dirCount = n.realLoaded ? vfs.children(n.id).length : (n.count ?? vfs.children(n.id).length);
+  const size = n.dir ? (n.cloudProvider && !n.cloudLoaded ? "Cloud" : `${dirCount} item${dirCount === 1 ? "" : "s"}`) : fmtSize(n.size, t.units);
 
   if (view === "Grid")
     return (
@@ -286,7 +304,7 @@ function Pane({ idx, onOpen }: { idx: number; onOpen: (pane: number, n: VNode, s
       {locked ? (
         <VaultGate />
       ) : (
-        <div className="min-h-0 flex-1 overflow-auto p-1.5 pb-16">
+        <div className="min-h-0 flex-1 overflow-auto p-1.5">
           {path[0]?.id === "vault" && (
             <div className="mb-1 flex flex-wrap items-center gap-2 px-2 py-1">
               <span className="text-[0.82rem] text-muted">Names encrypted · content encryption and FLAG_SECURE simulated</span>
@@ -358,7 +376,6 @@ export default function Files() {
   const isActive = tab === "Files";
   const [dlg, setDlg] = useState<Dlg>(null);
   const box = useRef<HTMLDivElement>(null);
-  const importInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (params.dir) {
@@ -384,7 +401,8 @@ export default function Files() {
   const fp = s.dual ? s.focusPane : 0;
   const dir = dirOf(fp);
   const other = dirOf(1 - fp);
-  const targets = (s.selection.length ? s.selection : s.cursor ? [s.cursor] : []).filter((i) => vfs.get(i)?.parent && (s.selection.length ? true : vfs.get(i)?.parent === dir || s.expanded.length > 0));
+  const activeCursor = liveCursor || s.cursor;
+  const targets = (s.selection.length ? s.selection : activeCursor ? [activeCursor] : []).filter((i) => vfs.get(i)?.parent && (s.selection.length ? true : vfs.get(i)?.parent === dir || s.expanded.length > 0));
   const view = s.views[dir] ?? s.view;
   const focusRow = (pane: number, preferredId?: string) =>
     setTimeout(() => {
@@ -402,6 +420,7 @@ export default function Files() {
     if (n.note === "locked") return quickLook(n.id, siblings);
     if (files.get().views[dirOf(pane)] === "Tree" || (!files.get().views[dirOf(pane)] && files.get().view === "Tree")) {
       if (n.dir || n.archive) {
+        if (n.realPath && !n.realLoaded) vfs.loadNativeDir(n.id);
         if (n.archive) vfs.mountZip(n.id);
         if (n.cloudProvider && n.dir && !n.cloudLoaded) fetchCloudFolder(n.id);
         files.set((st) => ({ expanded: st.expanded.includes(n.id) ? st.expanded.filter((x) => x !== n.id) : [...st.expanded, n.id] }));
@@ -466,7 +485,7 @@ export default function Files() {
     "back",
     () => {
       const path = vfs.pathOf(dir);
-      if (s.selection.length) return files.set({ selection: [] });
+      if (s.selection.length || s.selectMode) return files.set({ selection: [], selectMode: false });
       if (path.length > 1) {
         const exitedId = dir;
         setDir(fp, path[path.length - 2].id);
@@ -483,10 +502,11 @@ export default function Files() {
     () => {
       if (overlayOpen()) return;
       const row = (document.activeElement as HTMLElement | null)?.dataset.row;
-      if (row) files.set({ cursor: row });
+      if (row) liveCursor = row;
       const st = files.get();
       const curDir = dirOf(st.dual ? st.focusPane : 0);
-      const curTargets = (st.selection.length ? st.selection : st.cursor ? [st.cursor] : []).filter(
+      const cId = liveCursor || st.cursor;
+      const curTargets = (st.selection.length ? st.selection : cId ? [cId] : []).filter(
         (i) => vfs.get(i)?.parent && (st.selection.length ? true : vfs.get(i)?.parent === curDir || st.expanded.length > 0),
       );
       setDlg({
@@ -570,6 +590,9 @@ export default function Files() {
         <Btn sm onClick={() => files.set({ desc: !s.desc })} aria-label="Sort direction">{s.desc ? "↓" : "↑"}</Btn>
         <Btn sm on={s.foldersFirst} onClick={() => files.set({ foldersFirst: !s.foldersFirst })}>Folders first</Btn>
         <Btn sm on={t.showHidden} onClick={() => theme.set({ showHidden: !t.showHidden })}><Eye size={13} /> Hidden</Btn>
+        <Btn sm on={s.selectMode} onClick={() => files.set((st) => ({ selectMode: !st.selectMode, selection: st.selectMode ? [] : st.selection }))}>
+          <ListChecks size={13} /> {s.selectMode ? `Done (${s.selection.length})` : "Select"}
+        </Btn>
         <Btn sm on={s.dual} onClick={() => files.set({ dual: !s.dual, focusPane: 0 })}><Columns2 size={13} /> Dual</Btn>
         {s.dual && (
           <>
@@ -583,21 +606,6 @@ export default function Files() {
             <RefreshCw size={13} className={s.cloudLoading === dir ? "animate-spin" : ""} /> Refresh
           </Btn>
         )}
-        <Btn sm onClick={() => importInput.current?.click()}><Upload size={13} /> Import Local File</Btn>
-        <input
-          ref={importInput}
-          type="file"
-          hidden
-          multiple
-          onChange={(e) => {
-            if (e.target.files?.length) {
-              const dest = vfs.isWritable(dir) ? dir : "downloads";
-              const ids = vfs.ingestFiles(e.target.files, dest);
-              if (ids.length && dest === dir) focusRow(fp, ids[0]);
-            }
-            e.target.value = "";
-          }}
-        />
         <Btn sm onClick={() => writable(dir) && setDlg({ t: "newfolder", ids: [] })}><FolderPlus size={13} /> New</Btn>
       </div>
 
@@ -624,22 +632,31 @@ export default function Files() {
         )}
       </div>
 
-      {/* Floating liquid-glass dock */}
-      <div className="absolute inset-x-0 bottom-3 z-10 flex justify-center pointer-events-none">
-        <div className="glass pointer-events-auto flex items-center gap-1 rounded-full p-1.5" style={{ background: "color-mix(in srgb, var(--solid) 72%, transparent)" }}>
-          {s.selection.length > 0 && <span className="mono px-3 text-[0.86rem] text-accent">{s.selection.length} selected</span>}
-          {s.clip && (
+      {/* D-pad-accessible action dock directly below the file list */}
+      <div className="flex shrink-0 justify-center pt-0.5">
+        <div className="glass flex flex-wrap items-center gap-1 rounded-full p-1" style={{ background: "color-mix(in srgb, var(--solid) 86%, transparent)" }}>
+          <Btn sm on={s.selectMode} onClick={() => files.set((st) => ({ selectMode: !st.selectMode, selection: st.selectMode ? [] : st.selection }))}>
+            <ListChecks size={14} /> {s.selectMode ? `Done (${s.selection.length})` : "Select"}
+          </Btn>
+          {s.selectMode && (
             <>
-              <Btn kind="primary" onClick={paste}><ClipboardPaste size={15} /> Paste {s.clip.ids.length}</Btn>
-              <Btn onClick={() => files.set({ clip: null })} aria-label="Clear clipboard"><X size={15} /></Btn>
+              <Btn sm onClick={() => files.set({ selection: listing(dir).filter((x) => !x.traversal).map((x) => x.id), selectMode: true })}>All</Btn>
+              {s.selection.length > 0 && <Btn sm onClick={() => files.set({ selection: [] })}>Clear</Btn>}
             </>
           )}
-          <Btn onClick={() => transfer("copy")}><Copy size={15} /> Copy{s.dual ? " →" : ""}</Btn>
-          <Btn onClick={() => transfer("move")}><FolderInput size={15} /> Move{s.dual ? " →" : ""}</Btn>
-          <Btn onClick={rename}><PencilLine size={15} /> Rename</Btn>
-          <Btn onClick={extract}><ArchiveRestore size={15} /> Extract</Btn>
-          <Btn onClick={() => need(() => setDlg({ t: "send", ids: targets }))}><Send size={15} /> Send</Btn>
-          <Btn onClick={() => setDlg({ t: "menu", ids: targets })}><MoreHorizontal size={15} /> More</Btn>
+          {!s.selectMode && s.selection.length > 0 && <span className="mono px-3 text-[0.86rem] text-accent">{s.selection.length} selected</span>}
+          {s.clip && (
+            <>
+              <Btn sm kind="primary" onClick={paste}><ClipboardPaste size={14} /> Paste {s.clip.ids.length}</Btn>
+              <Btn sm onClick={() => files.set({ clip: null })} aria-label="Clear clipboard"><X size={14} /></Btn>
+            </>
+          )}
+          <Btn sm onClick={() => transfer("copy")}><Copy size={14} /> Copy{s.dual ? " →" : ""}</Btn>
+          <Btn sm onClick={() => transfer("move")}><FolderInput size={14} /> Move{s.dual ? " →" : ""}</Btn>
+          <Btn sm onClick={rename}><PencilLine size={14} /> Rename</Btn>
+          <Btn sm onClick={extract}><ArchiveRestore size={14} /> Extract</Btn>
+          <Btn sm onClick={() => need(() => setDlg({ t: "send", ids: targets }))}><Send size={14} /> Send</Btn>
+          <Btn sm onClick={() => setDlg({ t: "menu", ids: targets })}><MoreHorizontal size={14} /> More</Btn>
         </div>
       </div>
 
@@ -649,8 +666,20 @@ export default function Files() {
           onClose={() => setDlg(null)}
           items={[
             { label: "QuickLook", icon: <Eye size={16} />, disabled: !m0 || m0.dir, run: () => quickLook(m0!.id, listing(m0!.parent!).filter((x) => !x.dir).map((x) => x.id)) },
-            { label: s.selection.includes(menuTargets[0] ?? s.cursor) ? "Deselect" : "Select", icon: <Check size={16} />, disabled: !m0, run: () => { const id = menuTargets[0]; if (!id) return; files.set((st) => ({ selection: st.selection.includes(id) ? st.selection.filter((x) => x !== id) : [...st.selection, id] })); } },
-            { label: "Select all", icon: <ListChecks size={16} />, run: () => files.set({ selection: listing(dir).filter((x) => !x.traversal).map((x) => x.id) }) },
+            {
+              label: s.selection.includes(menuTargets[0] ?? activeCursor) ? "Deselect" : "Multi-Select",
+              icon: <Check size={16} />,
+              disabled: !m0,
+              run: () => {
+                const id = menuTargets[0];
+                if (!id) return;
+                files.set((st) => ({
+                  selectMode: true,
+                  selection: st.selection.includes(id) ? st.selection.filter((x) => x !== id) : [...st.selection, id],
+                }));
+              },
+            },
+            { label: "Select all", icon: <ListChecks size={16} />, run: () => files.set({ selectMode: true, selection: listing(dir).filter((x) => !x.traversal).map((x) => x.id) }) },
             { label: "Copy", icon: <Copy size={16} />, disabled: !m0, run: () => { if (s.dual) { if (writable(other)) startJob("copy", menuTargets, other); files.set({ selection: [] }); } else { files.set({ clip: { op: "copy", ids: menuTargets }, selection: [] }); toast(`${menuTargets.length} item${menuTargets.length > 1 ? "s" : ""} ready — press Paste`); } } },
             { label: "Move", icon: <FolderInput size={16} />, disabled: !m0, run: () => { if (s.dual) { if (writable(other)) startJob("move", menuTargets, other); files.set({ selection: [] }); } else { files.set({ clip: { op: "move", ids: menuTargets }, selection: [] }); toast(`${menuTargets.length} item${menuTargets.length > 1 ? "s" : ""} ready — press Paste`); } } },
             { label: "Rename", icon: <PencilLine size={16} />, disabled: !m0, run: () => setDlg({ t: menuTargets.length > 1 ? "batch" : "rename", ids: menuTargets }) },

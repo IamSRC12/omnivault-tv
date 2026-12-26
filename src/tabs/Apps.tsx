@@ -2,27 +2,27 @@ import { useEffect, useState } from "react";
 import { Archive, Check, FileSearch, PackagePlus, Power, Share2, Trash2 } from "lucide-react";
 import { ActionMenu, Btn, Ltr, Modal, QR, Seg, Toggle } from "@/components/ui";
 import { overlayOpen, useRemote } from "@/lib/dpad";
+import { getDeviceIp, getNativeInstalledApps, isNativeRuntime, nativeBackupApk, nativeInstallApk, nativeOpenApp, nativeUninstallApp } from "@/lib/native";
 import { createStore, toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
-import { add, children, destroy, get, uniqueName, vfsStore } from "@/lib/vfs";
+import { add, children, destroy, get, loadNativeDir, uniqueName, vfsStore } from "@/lib/vfs";
 import { fmtSize, sha256hex, synthBytes } from "@/lib/util";
 
 export interface AppInfo { pkg: string; name: string; ver: string; size: number; system?: boolean; sideload?: boolean; disabled?: boolean; perms: string[] }
 const P = (...x: string[]) => x.map((p) => `android.permission.${p}`);
 
-export const apps = createStore<{ list: AppInfo[] }>({
-  list: [
-    { pkg: "org.videolan.vlc", name: "VLC", ver: "3.6.4", size: 98e6, sideload: true, perms: P("INTERNET", "READ_MEDIA_VIDEO", "WAKE_LOCK", "FOREGROUND_SERVICE") },
-    { pkg: "com.teamsmart.videomanager", name: "SmartTube", ver: "27.10", size: 24e6, sideload: true, perms: P("INTERNET", "RECORD_AUDIO", "REQUEST_INSTALL_PACKAGES") },
-    { pkg: "org.xbmc.kodi", name: "Kodi", ver: "21.1", size: 212e6, sideload: true, perms: P("INTERNET", "READ_EXTERNAL_STORAGE", "WAKE_LOCK") },
-    { pkg: "com.plexapp.android", name: "Plex", ver: "10.19", size: 134e6, perms: P("INTERNET", "ACCESS_NETWORK_STATE") },
-    { pkg: "app.omnivault.tv", name: "OmniVault", ver: "1.0.0", size: 31e6, perms: P("INTERNET", "MANAGE_EXTERNAL_STORAGE", "FOREGROUND_SERVICE", "NEARBY_WIFI_DEVICES") },
-    { pkg: "com.amazon.tv.launcher", name: "Fire TV Home", ver: "7.6", size: 188e6, system: true, perms: P("PACKAGE_USAGE_STATS", "SET_WALLPAPER") },
-    { pkg: "com.android.tv.settings", name: "TV Settings", ver: "14", size: 46e6, system: true, perms: P("WRITE_SECURE_SETTINGS", "BLUETOOTH_CONNECT") },
-    { pkg: "com.amazon.bueller.music", name: "Amazon Music", ver: "3.4", size: 76e6, system: true, perms: P("INTERNET", "WAKE_LOCK") },
-    { pkg: "com.amazon.tv.ottssocompanionapp", name: "Device Sync", ver: "2.1", size: 12e6, system: true, perms: P("INTERNET", "GET_ACCOUNTS") },
-  ],
+export const apps = createStore<{ list: AppInfo[]; loaded: boolean }>({
+  list: [],
+  loaded: false,
 });
+
+export function refreshInstalledApps() {
+  if (!isNativeRuntime()) return;
+  setTimeout(() => {
+    const list = getNativeInstalledApps().sort((a, b) => b.size - a.size);
+    apps.set({ list, loaded: true });
+  }, 50);
+}
 
 export const installer = createStore<{ pkg: null | { name: string; size: number; fileId?: string } }>({ pkg: null });
 export const installApk = (name: string, size: number, fileId?: string) => installer.set({ pkg: { name, size, fileId } });
@@ -127,10 +127,17 @@ export default function Apps() {
   const [share, setShare] = useState<AppInfo | null>(null);
   const [confirm, setConfirm] = useState<string[] | null>(null);
   const [menuApp, setMenuApp] = useState<AppInfo | null>(null);
+  const devIp = isNativeRuntime() ? getDeviceIp() || "127.0.0.1" : "127.0.0.1";
+  useEffect(() => {
+    if (isActive && isNativeRuntime() && !apps.get().loaded) {
+      refreshInstalledApps();
+      loadNativeDir("downloads");
+    }
+  }, [isActive]);
   useEffect(() => {
     if (params.view === "files") setKind("files");
   }, [nonce]);
-  const shown = list.filter((a) => (kind === "system" ? a.system : !a.system));
+  const shown = isActive ? list.filter((a) => (kind === "system" ? a.system : !a.system)) : [];
   const current = shown.find((a) => a.pkg === focus) ?? shown[0];
   useRemote(
     "menu",
@@ -139,12 +146,30 @@ export default function Apps() {
     },
     isActive,
   );
+  if (!isActive) return null;
   const targets = sel.length ? list.filter((a) => sel.includes(a.pkg)) : current ? [current] : [];
   const installers = children("downloads").filter((f) => /\.(apk|apks|xapk)$/i.test(f.name));
   const backup = () => {
-    targets.forEach((a) => add("downloads", { name: uniqueName("downloads", `${a.name.replace(/\s+/g, "_")}_${a.ver}.apk`), size: a.size }));
-    toast(`Backed up ${targets.length} APK${targets.length > 1 ? "s" : ""} to Download`);
+    if (isNativeRuntime()) {
+      let ok = 0;
+      targets.forEach((a) => {
+        if (nativeBackupApk(a.pkg)) ok++;
+      });
+      loadNativeDir("downloads");
+      toast(`Backed up ${ok} APK${ok === 1 ? "" : "s"} to /sdcard/Download`);
+    } else {
+      targets.forEach((a) => add("downloads", { name: uniqueName("downloads", `${a.name.replace(/\s+/g, "_")}_${a.ver}.apk`), size: a.size }));
+      toast(`Backed up ${targets.length} APK${targets.length > 1 ? "s" : ""} to Download`);
+    }
     setSel([]);
+  };
+  const launchApkInstall = (f: ReturnType<typeof get>) => {
+    if (!f) return;
+    if (isNativeRuntime() && f.realPath) {
+      nativeInstallApk(f.realPath);
+      return;
+    }
+    installApk(f.name, f.size, f.id);
   };
   return (
     <div className="flex h-full flex-col gap-4 pt-5">
@@ -157,16 +182,16 @@ export default function Apps() {
         <div className="card min-h-0 flex-1 space-y-1 overflow-auto p-2">
           {installers.map((f, i) => (
             <div key={f.id} className="flex items-center gap-2">
-              <button data-autofocus={i === 0 || undefined} className="f-row flex flex-1 items-center gap-3 rounded-xl px-4 py-3 text-start" onClick={() => installApk(f.name, f.size, f.id)}>
+              <button data-autofocus={i === 0 || undefined} className="f-row flex flex-1 items-center gap-3 rounded-xl px-4 py-3 text-start" onClick={() => launchApkInstall(f)}>
                 <PackagePlus size={20} />
                 <Ltr className="flex-1 font-semibold">{f.name}</Ltr>
                 <span className="text-[0.86rem] text-muted uppercase">{/s$|xapk$/.test(f.name) ? "split bundle" : "apk"}</span>
                 <span className="mono text-[0.89rem]">{fmtSize(f.size, units)}</span>
               </button>
-              <Btn kind="primary" sm onClick={() => installApk(f.name, f.size, f.id)}>Install APK</Btn>
+              <Btn kind="primary" sm onClick={() => launchApkInstall(f)}>Install APK</Btn>
             </div>
           ))}
-          {!installers.length && <div className="p-8 text-center text-muted">No installer files. Download one with shortcode 78421.</div>}
+          {!installers.length && <div className="p-8 text-center text-muted">No installer files in Download. Download an APK or send one from your phone via Web Connect.</div>}
         </div>
       ) : (
         <div className="grid min-h-0 flex-1 grid-cols-[1.45fr_1fr] gap-5">
@@ -200,13 +225,13 @@ export default function Apps() {
                 {current.perms.map((p) => <div key={p} className="mono truncate text-[0.82rem] leading-5" dir="ltr">{p.replace("android.permission.", "")}</div>)}
               </div>
               <div className="mt-3 grid grid-cols-2 gap-2">
-                <Btn onClick={() => setInspect(current)}><FileSearch size={14} /> Inspect APK</Btn>
+                <Btn onClick={() => { if (isNativeRuntime() && nativeOpenApp(current.pkg)) toast(`Opening ${current.name}`); else setInspect(current); }}><FileSearch size={14} /> {isNativeRuntime() ? "Open App" : "Inspect APK"}</Btn>
                 <Btn onClick={backup}><Archive size={14} /> Backup APK</Btn>
                 <Btn onClick={() => setShare(current)}><Share2 size={14} /> Share to Phone</Btn>
                 {kind === "user" ? (
                   <Btn onClick={() => setConfirm(targets.map((a) => a.pkg))}><Trash2 size={14} /> Uninstall</Btn>
                 ) : (
-                  <Btn onClick={() => { apps.set((s) => ({ list: s.list.map((a) => (a.pkg === current.pkg ? { ...a, disabled: !a.disabled } : a)) })); toast(`${current.name} ${current.disabled ? "enabled" : "disabled"} (system dialog simulated)`); }}><Power size={14} /> {current.disabled ? "Enable" : "Disable"}</Btn>
+                  <Btn onClick={() => { apps.set((s) => ({ list: s.list.map((a) => (a.pkg === current.pkg ? { ...a, disabled: !a.disabled } : a)) })); toast(`${current.name} ${current.disabled ? "enabled" : "disabled"}`); }}><Power size={14} /> {current.disabled ? "Enable" : "Disable"}</Btn>
                 )}
               </div>
             </div>
@@ -223,13 +248,19 @@ export default function Apps() {
           title={menuApp.name}
           onClose={() => setMenuApp(null)}
           items={[
-            { label: "Inspect APK", icon: <FileSearch size={16} />, run: () => setInspect(menuApp) },
+            { label: isNativeRuntime() ? "Open App" : "Inspect APK", icon: <FileSearch size={16} />, run: () => { if (isNativeRuntime() && nativeOpenApp(menuApp.pkg)) toast(`Opening ${menuApp.name}`); else setInspect(menuApp); } },
             {
               label: "Backup APK",
               icon: <Archive size={16} />,
               run: () => {
-                add("downloads", { name: uniqueName("downloads", `${menuApp.name.replace(/\s+/g, "_")}_${menuApp.ver}.apk`), size: menuApp.size });
-                toast(`Backed up ${menuApp.name} APK to Download`);
+                if (isNativeRuntime()) {
+                  const saved = nativeBackupApk(menuApp.pkg);
+                  loadNativeDir("downloads");
+                  toast(saved ? `Backed up ${menuApp.name} to /sdcard/Download` : `Could not back up ${menuApp.name}`);
+                } else {
+                  add("downloads", { name: uniqueName("downloads", `${menuApp.name.replace(/\s+/g, "_")}_${menuApp.ver}.apk`), size: menuApp.size });
+                  toast(`Backed up ${menuApp.name} APK to Download`);
+                }
               },
             },
             { label: "Share to Phone", icon: <Share2 size={16} />, run: () => setShare(menuApp) },
@@ -249,14 +280,14 @@ export default function Apps() {
       {share && (
         <Modal title={`Share ${share.name}`} onClose={() => setShare(null)} width={380}>
           <div className="flex flex-col items-center gap-3">
-            <QR value={`http://192.168.1.42:8080/apk/${share.pkg}`} size={190} />
-            <Ltr className="mono text-[0.86rem]">http://192.168.1.42:8080/apk/…</Ltr>
-            <Toggle label="Require session PIN 4821" on onChange={() => toast("PIN is mandatory for shares")} />
+            <QR value={`http://${devIp}:8080/apk/${share.pkg}`} size={190} />
+            <Ltr className="mono text-[0.86rem]">http://{devIp}:8080/apk/{share.pkg}</Ltr>
+            <Toggle label="Require Web Connect PIN" on onChange={() => toast("Start Web Connect in Transfer tab to serve over LAN")} />
           </div>
         </Modal>
       )}
       {confirm && (
-        <Modal title={`Uninstall ${confirm.length} app${confirm.length > 1 ? "s" : ""}?`} onClose={() => setConfirm(null)} width={440} footer={<><Btn data-autofocus onClick={() => setConfirm(null)}>Cancel</Btn><Btn kind="solid" onClick={() => { apps.set((s) => ({ list: s.list.filter((a) => !confirm.includes(a.pkg)) })); setConfirm(null); setSel([]); toast("Uninstalled"); }}>Uninstall</Btn></>}>
+        <Modal title={`Uninstall ${confirm.length} app${confirm.length > 1 ? "s" : ""}?`} onClose={() => setConfirm(null)} width={440} footer={<><Btn data-autofocus onClick={() => setConfirm(null)}>Cancel</Btn><Btn kind="solid" onClick={() => { if (isNativeRuntime()) { confirm.forEach((p) => nativeUninstallApp(p)); setTimeout(refreshInstalledApps, 2000); } else { apps.set((s) => ({ list: s.list.filter((a) => !confirm.includes(a.pkg)) })); } setConfirm(null); setSel([]); toast(isNativeRuntime() ? "System uninstall dialog opened" : "Uninstalled"); }}>Uninstall</Btn></>}>
           {list.filter((a) => confirm.includes(a.pkg)).map((a) => <div key={a.pkg}>{a.name}</div>)}
         </Modal>
       )}

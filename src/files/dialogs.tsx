@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { BlobReader, BlobWriter, TextReader, ZipWriter } from "@zip.js/zip.js";
 import { Check, Undo2 } from "lucide-react";
 import { Btn, Ltr, Modal, QR, Seg, Toggle } from "@/components/ui";
+import { getDeviceIp, isNativeRuntime } from "@/lib/native";
 import { toast } from "@/lib/store";
 import { theme } from "@/lib/theme";
 import { add, children, countOf, destroy, filesUnder, get, getBlob, mountZip, nodes, pathString, rootOf, sizeOf, uniqueName, update, VNode } from "@/lib/vfs";
@@ -397,7 +398,7 @@ export function SendDialog({ ids, onClose }: { ids: string[]; onClose: () => voi
           {sent && <div className="pt-2 text-[0.93rem] text-accent">{pct < 100 ? `Sending to ${sent.split(" ·")[0]}… ${pct}%` : "✓ Delivered · SHA-256 verified"}</div>}
         </div>
         <div className="text-center">
-          <QR value={`http://192.168.1.42:8080/share/${ids.join("-")}`} size={150} />
+          <QR value={`http://${isNativeRuntime() ? getDeviceIp() || "127.0.0.1" : "127.0.0.1"}:8080/share/${ids.join("-")}`} size={150} />
           <div className="mt-2 text-[0.86rem] text-muted">Scan to download</div>
         </div>
       </div>

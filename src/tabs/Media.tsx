@@ -14,13 +14,16 @@ import {
   SkipForward,
   SlidersVertical,
   Upload,
+  Volume2,
+  VolumeX,
   X,
 } from "lucide-react";
 import { Bar, Btn, Ltr, Seg, Toggle } from "@/components/ui";
 import { artUrl } from "@/lib/art";
 import { useRemote } from "@/lib/dpad";
-import { toast, ui } from "@/lib/store";
-import { children, filesUnder, get, ingestFiles, nodes, pathString, resolveImageUrl, vfsStore, VNode } from "@/lib/vfs";
+import { getDeviceInfo, getNativeMediaFiles, isNativeRuntime } from "@/lib/native";
+import { adjustVolume, toast, ui } from "@/lib/store";
+import { children, filesUnder, findOrCreateNativeNode, get, ingestFiles, nodes, pathString, resolveImageUrl, vfsStore, VNode } from "@/lib/vfs";
 import { fmtTime, kindOf } from "@/lib/util";
 import {
   BANDS,
@@ -44,9 +47,24 @@ import hero from "@/assets/hero.jpg";
 
 function library(kind: "video" | "audio"): VNode[] {
   const seen = new Map<string, VNode>();
-  mediaAllow
-    .get()
-    .folders.forEach((f) => get(f) && filesUnder(f).forEach((n) => kindOf(n.name) === kind && seen.set(n.id, n)));
+  if (isNativeRuntime()) {
+    const roots = new Set<string>();
+    const info = getDeviceInfo();
+    if (info?.internalPath) roots.add(info.internalPath);
+    const usb = get("usb")?.realPath;
+    if (usb) roots.add(usb);
+    // Always auto-detect across all storage (no manual folder restriction needed)
+    if (roots.size) {
+      getNativeMediaFiles([...roots], kind).forEach((m) => {
+        const id = findOrCreateNativeNode(m.path, m.name, m.size, m.mtime, "internal");
+        const n = get(id);
+        if (n) seen.set(n.id, n);
+      });
+    }
+    return [...seen.values()];
+  }
+  const allowed = mediaAllow.get().folders;
+  allowed.forEach((f) => get(f) && filesUnder(f).forEach((n) => kindOf(n.name) === kind && seen.set(n.id, n)));
   nodes.forEach((n) => n.note === "dropped" && kindOf(n.name) === kind && seen.set(n.id, n));
   return [...seen.values()];
 }
@@ -67,10 +85,11 @@ export function Art({ name, size = 44 }: { name: string; size?: number }) {
   );
 }
 
-/** Sleek minimal warm-amber/silver live Canvas FFT Spectrum analyser (reads real AnalyserNode bins). */
+/** Sleek minimal warm-amber/silver live Canvas FFT Spectrum analyser (pauses cleanly when idle or hidden). */
 function SpectrumCanvas({ height = 34, bars = 24 }: { height?: number; bars?: number }) {
   const ref = useRef<HTMLCanvasElement>(null);
   const playing = music.use().playing;
+  const active = ui.use().tab === "Media";
 
   useEffect(() => {
     const canvas = ref.current;
@@ -92,18 +111,17 @@ function SpectrumCanvas({ height = 34, bars = 24 }: { height?: number; bars?: nu
       const bw = Math.max(2, (w - gap * (bars - 1)) / bars);
       for (let i = 0; i < bars; i++) {
         const bin = Math.min(buf.length - 1, Math.floor((i / bars) * 44));
-        const val = playing ? buf[bin] / 255 : 0.05;
+        const val = playing ? buf[bin] / 255 : 0.06;
         peaks[i] = val > peaks[i] ? val : Math.max(val, peaks[i] - 0.035);
 
         const bh = Math.max(3, val * (h - 2));
         const x = i * (bw + gap);
-        const grad = ctx.createLinearGradient(0, h, 0, h - bh);
-        grad.addColorStop(0, "rgba(229,169,82,0.55)");
-        grad.addColorStop(1, i % 3 === 0 ? "rgba(255,255,255,0.92)" : "rgba(229,169,82,0.95)");
-        ctx.fillStyle = playing ? grad : "rgba(255,255,255,0.16)";
-        ctx.beginPath();
-        ctx.roundRect(x, h - bh, bw, bh, 2);
-        ctx.fill();
+        if (playing) {
+          ctx.fillStyle = i % 3 === 0 ? "rgba(255,255,255,0.9)" : "rgba(229,169,82,0.92)";
+        } else {
+          ctx.fillStyle = "rgba(255,255,255,0.16)";
+        }
+        ctx.fillRect(x, h - bh, bw, bh);
 
         if (playing && peaks[i] > 0.1) {
           ctx.fillStyle = "rgba(255,255,255,0.55)";
@@ -111,12 +129,16 @@ function SpectrumCanvas({ height = 34, bars = 24 }: { height?: number; bars?: nu
         }
       }
 
-      raf = window.requestAnimationFrame(draw);
+      if (playing && active) {
+        raf = window.requestAnimationFrame(draw);
+      }
     };
 
-    raf = window.requestAnimationFrame(draw);
-    return () => window.cancelAnimationFrame(raf);
-  }, [playing, bars]);
+    draw();
+    return () => {
+      if (raf) window.cancelAnimationFrame(raf);
+    };
+  }, [playing, active, bars]);
 
   return (
     <canvas
@@ -211,8 +233,16 @@ function EqSlider({ label, value, onChange, color }: { label: string; value: num
 function MusicView({ books }: { books: boolean }) {
   const m = music.use();
   const marks = resume.use();
+  const vol = ui.use().volume;
+  const [mutedPrev, setMutedPrev] = useState(80);
   const [panel, setPanel] = useState<"Lyrics" | "Equalizer" | "Queue">(books ? "Queue" : "Equalizer");
-  const list = library("audio").filter((n) => n.name.endsWith(".m4b") === books);
+  const isActive = ui.use().tab === "Media";
+  const vfsVer = vfsStore.use().v;
+  const allowKey = mediaAllow.use().folders.join(",");
+  const list = useMemo(
+    () => (isActive ? library("audio").filter((n) => n.name.endsWith(".m4b") === books) : []),
+    [isActive, books, vfsVer, allowKey],
+  );
   const cur = get(m.queue[m.index]);
   const sleep = m.sleepAt ? Math.ceil((m.sleepAt - Date.now()) / 60000) : 0;
 
@@ -240,8 +270,8 @@ function MusicView({ books }: { books: boolean }) {
               <span className="block text-[0.82rem] text-muted">
                 {books && marks.pos[n.id]
                   ? `Resume at ${fmtTime(marks.pos[n.id].p)}`
-                  : n.blob
-                    ? "Local audio file"
+                  : n.blob || (n.realPath && isNativeRuntime())
+                    ? `${n.name.split(".").pop()!.toUpperCase()} · Local audio file`
                     : `${n.name.split(".").pop()!.toUpperCase()} · Web Audio ambient synth`}
               </span>
             </span>
@@ -290,6 +320,38 @@ function MusicView({ books }: { books: boolean }) {
           value={m.time}
           onChange={(e) => seekMusic(+e.target.value)}
         />
+
+        {/* Built-in Volume Control */}
+        <div className="mb-2.5 flex items-center gap-2 rounded-xl bg-black/25 px-3 py-1.5">
+          <Btn
+            sm
+            aria-label={vol === 0 ? "Unmute" : "Mute"}
+            onClick={() => {
+              if (vol > 0) {
+                setMutedPrev(vol);
+                ui.set({ volume: 0 });
+              } else {
+                ui.set({ volume: mutedPrev || 80 });
+              }
+            }}
+          >
+            {vol === 0 ? <VolumeX size={14} /> : <Volume2 size={14} />}
+          </Btn>
+          <Btn sm aria-label="Volume down" onClick={() => adjustVolume(-10)}>−</Btn>
+          <input
+            type="range"
+            aria-label="Volume"
+            className="flex-1"
+            dir="ltr"
+            min={0}
+            max={100}
+            step={2}
+            value={vol}
+            onChange={(e) => ui.set({ volume: +e.target.value })}
+          />
+          <Btn sm aria-label="Volume up" onClick={() => adjustVolume(10)}>+</Btn>
+          <span className="mono w-[3rem] text-end text-[0.82rem] text-ink2">{vol}%</span>
+        </div>
 
         <div className="mb-3 flex flex-wrap items-center gap-1.5">
           <Seg value={panel} options={["Equalizer", "Lyrics", "Queue"] as const} onChange={setPanel} />
@@ -402,7 +464,7 @@ export default function Media() {
   const isActive = tab === "Media";
   const res = resume.use();
   const { folders } = mediaAllow.use();
-  vfsStore.use();
+  const vfsVer = vfsStore.use().v;
   const [view, setView] = useState<"video" | "music" | "books" | "folders">((params.view as "video") ?? "video");
   const file = useRef<HTMLInputElement>(null);
 
@@ -420,7 +482,11 @@ export default function Media() {
   useRemote("rew", () => seekMusic(music.get().time - 10), isActive && music.get().visible);
   useRemote("ff", () => seekMusic(music.get().time + 10), isActive && music.get().visible);
 
-  const videos = library("video");
+  const allowKey = folders.join(",");
+  const videos = useMemo(
+    () => (isActive && view === "video" ? library("video") : []),
+    [isActive, view, vfsVer, allowKey],
+  );
   const candidates = [
     "movies",
     "music",

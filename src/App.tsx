@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Component, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Header, HoldRingHud, RemoteHud, Toasts, VolumeHud } from "@/components/Chrome";
 import { AnalyzerScreen } from "@/components/Analyzer";
 import { PinPad } from "@/components/ui";
@@ -12,12 +12,14 @@ import {
   handleKeyPressCapture,
   handleKeyUp,
   handlePointerDown,
+  installNativeRemoteHooks,
   overlayOpen,
   useRemote,
 } from "@/lib/dpad";
 import { go, TABS, toast, ui } from "@/lib/store";
 import { cssVars, theme } from "@/lib/theme";
-import { ensureCloudMount, get, ingestFiles, loadCloudDir } from "@/lib/vfs";
+import { getPermissions, isNativeRuntime, requestNativePermissions } from "@/lib/native";
+import { ensureCloudMount, get, ingestFiles, loadCloudDir, loadNativeDir, refreshNativeStorage } from "@/lib/vfs";
 import { getCloudDisplayName, OAUTH_META, parseOAuthCallback, saveOAuthToken, type OAuthProvider } from "@/lib/cloud";
 import { kindOf } from "@/lib/util";
 import { Viewer } from "@/files/viewers";
@@ -29,7 +31,7 @@ import Files from "@/tabs/Files";
 import Media, { MusicBar } from "@/tabs/Media";
 import Transfer from "@/tabs/Transfer";
 import Downloader from "@/tabs/Downloader";
-import Apps, { installApk, InstallerHost } from "@/tabs/Apps";
+import Apps, { installApk, InstallerHost, refreshInstalledApps } from "@/tabs/Apps";
 import Settings from "@/tabs/Settings";
 
 function AppLock({ onUnlock }: { onUnlock: () => void }) {
@@ -79,6 +81,46 @@ function RootBack() {
   return null;
 }
 
+class AppErrorBoundary extends Component<{ children: ReactNode }, { error: Error | null }> {
+  state: { error: Error | null } = { error: null };
+  static getDerivedStateFromError(error: Error) {
+    return { error };
+  }
+  componentDidCatch(error: Error) {
+    console.error("OmniVault render error:", error);
+    try {
+      window.OmniVaultNative?.logError?.(`${error.name}: ${error.message}\n${error.stack ?? ""}`);
+    } catch {
+      /* ignore */
+    }
+  }
+  render() {
+    if (this.state.error) {
+      return (
+        <div className="fixed inset-0 flex flex-col items-center justify-center gap-4 bg-[#090A0D] p-10 text-center text-white">
+          <div className="text-2xl font-bold text-[#E5A952]">OmniVault encountered an error</div>
+          <pre className="max-h-60 max-w-3xl overflow-auto whitespace-pre-wrap rounded-xl border border-white/15 bg-black/50 p-4 text-start font-mono text-xs text-white/80">
+            {this.state.error.name}: {this.state.error.message}
+            {"\n"}
+            {this.state.error.stack ?? ""}
+          </pre>
+          <button
+            type="button"
+            onClick={() => {
+              this.setState({ error: null });
+              window.location.reload();
+            }}
+            className="rounded-full bg-[#E5A952] px-6 py-2.5 text-sm font-bold text-black"
+          >
+            Reload OmniVault
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 export default function App() {
   const t = theme.use();
   const { tab, navSwitch, nonce } = ui.use();
@@ -99,6 +141,7 @@ export default function App() {
     window.addEventListener("keyup", handleKeyUp, true);
     window.addEventListener("pointerdown", handlePointerDown);
     window.addEventListener("blur", cancelPendingHold);
+    const cleanupNative = installNativeRemoteHooks();
     const vis = () => {
       if (document.hidden) {
         hidden.current = Date.now();
@@ -116,7 +159,68 @@ export default function App() {
       window.removeEventListener("keyup", handleKeyUp, true);
       window.removeEventListener("pointerdown", handlePointerDown);
       window.removeEventListener("blur", cancelPendingHold);
+      cleanupNative();
       document.removeEventListener("visibilitychange", vis);
+    };
+  }, []);
+
+  // Forward uncaught errors to native Logcat on Fire TV
+  useEffect(() => {
+    const onErr = (e: ErrorEvent) => {
+      try {
+        window.OmniVaultNative?.logError?.(`window.error: ${e.message} @ ${e.filename}:${e.lineno}:${e.colno}`);
+      } catch {
+        /* ignore */
+      }
+    };
+    const onRej = (e: PromiseRejectionEvent) => {
+      try {
+        window.OmniVaultNative?.logError?.(`unhandledrejection: ${String(e.reason)}`);
+      } catch {
+        /* ignore */
+      }
+    };
+    window.addEventListener("error", onErr);
+    window.addEventListener("unhandledrejection", onRej);
+    return () => {
+      window.removeEventListener("error", onErr);
+      window.removeEventListener("unhandledrejection", onRej);
+    };
+  }, []);
+
+  // Native Fire TV startup: defer slightly so first UI frame paints immediately, then load real storage, apps & dirs
+  useEffect(() => {
+    if (!isNativeRuntime()) return;
+    const syncAll = () => {
+      try {
+        refreshNativeStorage();
+        loadNativeDir("internal");
+        loadNativeDir("downloads");
+        refreshInstalledApps();
+      } catch (err) {
+        try {
+          window.OmniVaultNative?.logError?.(`startup sync error: ${String(err)}`);
+        } catch {
+          /* ignore */
+        }
+      }
+    };
+    const timer = window.setTimeout(() => {
+      syncAll();
+      try {
+        const p = getPermissions();
+        if (p && !p.storage) requestNativePermissions();
+      } catch {
+        /* ignore */
+      }
+    }, 60);
+    const prevPerm = window.__onPermissionsUpdated;
+    window.__onPermissionsUpdated = () => {
+      syncAll();
+    };
+    return () => {
+      window.clearTimeout(timer);
+      window.__onPermissionsUpdated = prevPerm;
     };
   }, []);
 
@@ -258,10 +362,12 @@ export default function App() {
   };
 
   return (
+    <AppErrorBoundary>
     <div
       className="ov-root fixed inset-0 flex items-center justify-center overflow-hidden"
       style={cssVars(t) as React.CSSProperties}
       data-surface={t.surfaceMode}
+      data-native={isNativeRuntime() ? "true" : undefined}
       onDragOver={(e) => {
         e.preventDefault();
         if (e.dataTransfer.types.includes("Files")) setDragging(true);
@@ -332,5 +438,6 @@ export default function App() {
       <HoldRingHud />
       <RemoteHud />
     </div>
+    </AppErrorBoundary>
   );
 }

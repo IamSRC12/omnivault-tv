@@ -186,7 +186,7 @@ export function clearOAuthToken(provider: OAuthProvider) {
 
 export function getOAuthRedirectUri(provider: OAuthProvider): string {
   if (isNativeCloudEnv()) {
-    return `http://127.0.0.1:8080/oauth-callback?oauth_provider=${provider}`;
+    return `http://127.0.0.1:8088/oauth-callback?oauth_provider=${provider}`;
   }
   return `${window.location.origin}/?oauth_provider=${provider}`;
 }

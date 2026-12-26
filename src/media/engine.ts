@@ -1,4 +1,5 @@
 import { hash32 } from "@/lib/art";
+import { fileUri, isNativeRuntime } from "@/lib/native";
 import { createStore, load, save, toast, ui } from "@/lib/store";
 import { children, get, nodes } from "@/lib/vfs";
 import { kindOf } from "@/lib/util";
@@ -24,7 +25,7 @@ export function playVideo(id: string, startAt: number | null = null) {
 export const closeVideo = () => player.set({ id: null });
 
 /* ---------- Opt-in Folder Allowlist (shared across Media header & Media Folders tab) ---------- */
-export const mediaAllow = createStore({ folders: load<string[]>("ov.allow", ["movies", "music", "audiobooks"]) });
+export const mediaAllow = createStore({ folders: load<string[]>("ov.allow", ["internal", "usb"]) });
 mediaAllow.subscribe(() => save("ov.allow", mediaAllow.get().folders));
 
 /* ---------- Music / Audiobooks — Real Web Audio Synth + 10-Band EQ + FFT Spectrum ---------- */
@@ -119,10 +120,14 @@ function ensureCtx(): AudioContext | null {
   }
 }
 
-// Keep master gain synced with global Mi TV volume rocker (`-` / `=`)
+// Keep master gain and native HTMLAudioElement volume synced with volume controls
 ui.subscribe(() => {
+  const v = Math.max(0, Math.min(1, ui.get().volume / 100));
   if (master && ctx) {
-    master.gain.setTargetAtTime(ui.get().volume / 100, ctx.currentTime, 0.015);
+    master.gain.setTargetAtTime(v, ctx.currentTime, 0.015);
+  }
+  if (audio) {
+    audio.volume = v;
   }
 });
 
@@ -255,7 +260,6 @@ function startProc(seedName: string, audiobook: boolean) {
 function ensureAudioEl(): HTMLAudioElement {
   if (audio) return audio;
   audio = new Audio();
-  audio.crossOrigin = "anonymous";
   audio.addEventListener("timeupdate", () => {
     if (!music.get().synthMode && audio) {
       const s = music.get();
@@ -268,13 +272,16 @@ function ensureAudioEl(): HTMLAudioElement {
   audio.addEventListener("pause", () => !music.get().synthMode && music.set({ playing: false }));
   audio.addEventListener("ended", () => !music.get().synthMode && step(1));
 
-  const c = ensureCtx();
-  if (c && bus && !mediaSrcBound) {
-    try {
-      c.createMediaElementSource(audio).connect(bus);
-      mediaSrcBound = true;
-    } catch {
-      /* ignore */
+  // On Fire TV WebView, local file:// audio cannot be routed through Web Audio createMediaElementSource without CORS muting
+  if (!isNativeRuntime()) {
+    const c = ensureCtx();
+    if (c && bus && !mediaSrcBound) {
+      try {
+        c.createMediaElementSource(audio).connect(bus);
+        mediaSrcBound = true;
+      } catch {
+        /* ignore */
+      }
     }
   }
   return audio;
@@ -338,21 +345,22 @@ export function playMusic(queue: string[], index = 0) {
   const saved = resume.get().pos[id];
   const startAt = isBook && saved && saved.p < saved.d - 2 ? saved.p : 0;
 
-  if (n.blob) {
-    // Real user-dropped audio file routed through the exact 10-band EQ + AnalyserNode chain
+  if (n.blob || (n.realPath && isNativeRuntime())) {
+    // Play real user audio file (blob on web, direct file:// URI on Fire TV so the exact chosen track plays!)
     const a = ensureAudioEl();
     let url = urls.get(id);
     if (!url) {
-      url = URL.createObjectURL(n.blob);
+      url = n.blob ? URL.createObjectURL(n.blob) : fileUri(n.realPath!);
       urls.set(id, url);
     }
     a.src = url;
+    a.volume = Math.max(0, Math.min(1, ui.get().volume / 100));
     a.playbackRate = music.get().rate;
     a.currentTime = startAt;
     music.set({ queue, index, visible: true, playing: true, time: startAt, duration: 180, synthMode: false });
     a.play().catch(() => {
       music.set({ playing: false });
-      toast("Press Play to start audio");
+      toast(`Could not play ${n.name}`);
     });
   } else {
     // Continuous multi-voice Web Audio ambient synth fallback for VFS demo tracks

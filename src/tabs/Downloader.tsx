@@ -30,11 +30,8 @@ const done = (d: DL) => d.segs.reduce((a, s) => a + (s.pos - s.start), 0);
 
 let did = 3;
 const engine = createStore<{ list: DL[]; selected: number }>({
-  selected: 1,
-  list: [
-    { id: 1, name: "Nature_4K_Reel.mp4", url: "https://cdn.files.example/r/8842?sig=3f9a", size: 1.42e9, segs: split(1.42e9, 16, 0.36, "reel"), n: 16, status: "paused", folder: "movies", expireAt: 0.52, steals: 3, speed: 0, page: "video.example", redirects: [] },
-    { id: 2, name: "OmniVault_Theme_Pack.zip", url: "https://files.example/theme.zip", size: 18e6, segs: [{ start: 0, end: 18e6, pos: 18e6, speed: 1 }], n: 1, status: "done", folder: "downloads", steals: 0, speed: 0, page: "files.example", redirects: [] },
-  ],
+  selected: 0,
+  list: [],
 });
 const patch = (id: number, p: Partial<DL>) => engine.set((s) => ({ list: s.list.map((d) => (d.id === id ? { ...d, ...p } : d)) }));
 
@@ -195,9 +192,9 @@ function recordCompletedDownload(name: string, size: number, dlUrl: string, blob
 const CODES: Record<string, [string, number]> = { "78421": ["StreamPlayer_universal.apk", 86e6], "12345": ["TVLauncher_2.8.apk", 22e6], "55010": ["SpeedTest_tv.apk", 18e6] };
 
 function ShortcodeBar({ onBrowse }: { onBrowse: (url: string) => void }) {
-  const [code, setCode] = useState("78421");
+  const [code, setCode] = useState("");
   const [url, setUrl] = useState("");
-  const [mode, setMode] = useState<"code" | "url">("code");
+  const [mode, setMode] = useState<"code" | "url">("url");
   const [chain, setChain] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [fresh, setFresh] = useState(true);
@@ -325,7 +322,7 @@ function ShortcodeBar({ onBrowse }: { onBrowse: (url: string) => void }) {
         </>
       ) : (
         <>
-          <input className="input mono flex-1" dir="ltr" placeholder="https://files.example/movie.mp4" value={url} onChange={(e) => setUrl(e.target.value)} onKeyDown={(e) => e.key === "Enter" && run()} />
+          <input className="input mono flex-1" dir="ltr" placeholder="https://example.org/video.mp4 or website URL" value={url} onChange={(e) => setUrl(e.target.value)} onKeyDown={(e) => e.key === "Enter" && run()} />
           <Btn kind="primary" className="!px-6 !py-3" onClick={run}>GO <ArrowRight size={17} /></Btn>
         </>
       )}
@@ -461,7 +458,7 @@ function Page({ url }: { url: string }) {
       <div className="space-y-3 p-6">
         <div className="flex items-center justify-between gap-3">
           <div className="text-[1.57rem] font-bold">Private start page</div>
-          <Btn sm kind="primary" onClick={() => navigate("https://duckduckgo.com")}>
+          <Btn sm kind="primary" data-autofocus onClick={() => navigate("https://duckduckgo.com")}>
             <ExternalLink size={13} /> Open Live Browser
           </Btn>
         </div>

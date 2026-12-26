@@ -1,16 +1,26 @@
 package app.omnivault.tv;
 
+import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.StatFs;
 import android.os.SystemClock;
+import android.provider.Settings;
+import android.util.Base64;
 import android.util.Log;
 import android.view.KeyEvent;
 import android.view.View;
@@ -31,10 +41,18 @@ import android.webkit.WebViewClient;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.lang.ref.WeakReference;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 
@@ -53,6 +71,7 @@ public class MainActivity extends Activity {
     private static final int OBSIDIAN_BG = Color.parseColor("#090A0D");
     private static final long BACK_EXIT_WINDOW_MS = 2000L;
     private static final int FILE_CHOOSER_REQUEST = 1001;
+    private static final int PERMISSION_REQUEST = 1002;
 
     private static WeakReference<MainActivity> activeInstance = new WeakReference<>(null);
 
@@ -63,6 +82,15 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> filePathCallback;
     private WebConnectServer webConnectServer;
     private long lastRootBackMs = 0L;
+    private final Handler centerHandler = new Handler(Looper.getMainLooper());
+    private volatile boolean nativeEnterPassthrough = false;
+    private boolean centerDownActive = false;
+    private boolean centerLongFired = false;
+    private final Runnable centerLongPressRunnable = () -> {
+        if (!centerDownActive || webView == null) return;
+        centerLongFired = true;
+        webView.evaluateJavascript("window.__ovNativeMenu && window.__ovNativeMenu();", null);
+    };
 
     @SuppressLint("SetJavaScriptEnabled")
     @SuppressWarnings("deprecation")
@@ -119,13 +147,16 @@ public class MainActivity extends Activity {
         ));
 
         webView = new WebView(this);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
+            WebView.setWebContentsDebuggingEnabled(true);
+        }
         webView.setBackgroundColor(OBSIDIAN_BG);
         webView.setVerticalScrollBarEnabled(false);
         webView.setHorizontalScrollBarEnabled(false);
         webView.setOverScrollMode(View.OVER_SCROLL_NEVER);
         webView.setFocusable(true);
         webView.setFocusableInTouchMode(true);
-        webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
+        // Leave layer type default (LAYER_TYPE_NONE) so Chromium avoids a duplicate 50MB GL backing layer on 1GB TVs
 
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
@@ -185,12 +216,30 @@ public class MainActivity extends Activity {
                 view.requestFocus();
                 applyImmersiveFullscreen();
             }
+
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                Log.e(TAG, "WebView error " + errorCode + ": " + description + " (" + failingUrl + ")");
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, android.webkit.RenderProcessGoneDetail detail) {
+                Log.e(TAG, "WebView render process gone (didCrash=" + (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && detail != null && detail.didCrash()) + ")");
+                return false;
+            }
         });
 
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
             public boolean onConsoleMessage(ConsoleMessage cm) {
-                Log.d(TAG, cm.messageLevel() + ": " + cm.message() + " (" + cm.sourceId() + ":" + cm.lineNumber() + ")");
+                String msg = cm.messageLevel() + ": " + cm.message() + " (" + cm.sourceId() + ":" + cm.lineNumber() + ")";
+                if (cm.messageLevel() == ConsoleMessage.MessageLevel.ERROR) {
+                    Log.e(TAG, msg);
+                } else if (cm.messageLevel() == ConsoleMessage.MessageLevel.WARNING) {
+                    Log.w(TAG, msg);
+                } else {
+                    Log.i(TAG, msg);
+                }
                 return true;
             }
 
@@ -324,6 +373,16 @@ public class MainActivity extends Activity {
         }
 
         @JavascriptInterface
+        public void logError(String message) {
+            Log.e(TAG, "JS: " + (message != null ? message : ""));
+        }
+
+        @JavascriptInterface
+        public void setNativeEnterPassthrough(boolean passthrough) {
+            nativeEnterPassthrough = passthrough;
+        }
+
+        @JavascriptInterface
         public String getDeviceIp() {
             return WebConnectServer.detectLocalIpAddress();
         }
@@ -331,7 +390,7 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String startWebConnect(String pin, int port, int idleSec) {
             if (webConnectServer == null) return "";
-            int safePort = port > 0 ? port : 8080;
+            int safePort = port > 0 ? port : 8088;
             return webConnectServer.start(pin, safePort, idleSec);
         }
 
@@ -355,6 +414,512 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void uninstallApp(String pkg) {
             runOnUiThread(() -> triggerUninstall(pkg));
+        }
+
+        @JavascriptInterface
+        public String getDeviceInfo() {
+            try {
+                JSONObject o = new JSONObject();
+                o.put("manufacturer", Build.MANUFACTURER);
+                o.put("model", Build.MODEL);
+                o.put("device", Build.DEVICE);
+                o.put("release", Build.VERSION.RELEASE);
+                o.put("sdk", Build.VERSION.SDK_INT);
+                o.put("ip", WebConnectServer.detectLocalIpAddress());
+                o.put("isFireTv", "amazon".equalsIgnoreCase(Build.MANUFACTURER)
+                        || getPackageManager().hasSystemFeature("amazon.hardware.fire_tv"));
+                o.put("internalPath", Environment.getExternalStorageDirectory().getAbsolutePath());
+                File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                o.put("downloadPath", dl != null ? dl.getAbsolutePath() : "/storage/emulated/0/Download");
+                return o.toString();
+            } catch (Exception e) {
+                return "{}";
+            }
+        }
+
+        @JavascriptInterface
+        public String getPermissionsStatus() {
+            return buildPermissionsJson();
+        }
+
+        @JavascriptInterface
+        public void requestPermissions() {
+            runOnUiThread(() -> triggerPermissionRequest());
+        }
+
+        @JavascriptInterface
+        public void openAppSettings() {
+            runOnUiThread(() -> {
+                try {
+                    Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + getPackageName()));
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "Open Settings -> Applications -> OmniVault", Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void openInstallUnknownAppsSettings() {
+            runOnUiThread(() -> {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    try {
+                        Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + getPackageName()));
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                        startActivity(i);
+                        return;
+                    } catch (Exception ignored) {
+                    }
+                }
+                openAppSettings();
+            });
+        }
+
+        @JavascriptInterface
+        public String getStorageStats() {
+            try {
+                JSONObject o = new JSONObject();
+                File internal = Environment.getExternalStorageDirectory();
+                StatFs sf = new StatFs(internal.getAbsolutePath());
+                long iTotal = sf.getTotalBytes();
+                long iFree = sf.getAvailableBytes();
+                o.put("internalPath", internal.getAbsolutePath());
+                o.put("internalTotal", iTotal);
+                o.put("internalFree", iFree);
+                o.put("internalUsed", Math.max(0L, iTotal - iFree));
+
+                // Detect real mounted USB / removable SD drives under /storage
+                String usbPath = "";
+                long usbTotal = 0L, usbFree = 0L, usbUsed = 0L;
+                File storageDir = new File("/storage");
+                File[] mounts = storageDir.listFiles();
+                if (mounts != null) {
+                    for (File m : mounts) {
+                        String n = m.getName();
+                        if ("emulated".equals(n) || "self".equals(n) || !m.isDirectory()) continue;
+                        try {
+                            StatFs usf = new StatFs(m.getAbsolutePath());
+                            long t = usf.getTotalBytes();
+                            if (t > 0) {
+                                usbPath = m.getAbsolutePath();
+                                usbTotal = t;
+                                usbFree = usf.getAvailableBytes();
+                                usbUsed = Math.max(0L, t - usbFree);
+                                break;
+                            }
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                o.put("hasUsb", !usbPath.isEmpty());
+                o.put("usbPath", usbPath);
+                o.put("usbTotal", usbTotal);
+                o.put("usbFree", usbFree);
+                o.put("usbUsed", usbUsed);
+                return o.toString();
+            } catch (Exception e) {
+                Log.w(TAG, "getStorageStats failed", e);
+                return "{}";
+            }
+        }
+
+        @JavascriptInterface
+        public String listDir(String path) {
+            try {
+                File dir = new File(path == null || path.isEmpty()
+                        ? Environment.getExternalStorageDirectory().getAbsolutePath() : path);
+                File[] entries = dir.listFiles();
+                JSONArray arr = new JSONArray();
+                if (entries != null) {
+                    Arrays.sort(entries, (a, b) -> {
+                        if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
+                        return a.getName().compareToIgnoreCase(b.getName());
+                    });
+                    for (File f : entries) {
+                        JSONObject o = new JSONObject();
+                        o.put("name", f.getName());
+                        o.put("path", f.getAbsolutePath());
+                        o.put("isDir", f.isDirectory());
+                        o.put("size", f.isDirectory() ? 0L : f.length());
+                        if (f.isDirectory()) {
+                            String[] kids = f.list();
+                            o.put("childCount", kids != null ? kids.length : 0);
+                        }
+                        o.put("mtime", f.lastModified());
+                        o.put("hidden", f.isHidden() || f.getName().startsWith("."));
+                        o.put("readable", f.canRead());
+                        arr.put(o);
+                    }
+                }
+                return arr.toString();
+            } catch (Exception e) {
+                Log.w(TAG, "listDir failed: " + path, e);
+                return "[]";
+            }
+        }
+
+        @JavascriptInterface
+        public String getMediaFiles(String pathsJson, String kind) {
+            JSONArray out = new JSONArray();
+            try {
+                JSONArray roots = new JSONArray(pathsJson);
+                for (int i = 0; i < roots.length(); i++) {
+                    String rp = roots.optString(i, "");
+                    if (rp.isEmpty()) continue;
+                    scanMediaRecursive(new File(rp), kind, out, 0, 500);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "getMediaFiles failed", e);
+            }
+            return out.toString();
+        }
+
+        @JavascriptInterface
+        public String readTextFile(String path, int maxBytes) {
+            int limit = maxBytes > 0 ? maxBytes : 512 * 1024;
+            try (FileInputStream fis = new FileInputStream(new File(path))) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n, total = 0;
+                while ((n = fis.read(buf)) > 0 && total < limit) {
+                    int take = Math.min(n, limit - total);
+                    bos.write(buf, 0, take);
+                    total += take;
+                }
+                return new String(bos.toByteArray(), StandardCharsets.UTF_8);
+            } catch (Exception e) {
+                Log.w(TAG, "readTextFile failed: " + path, e);
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public String readFileBase64(String path, int maxBytes) {
+            int limit = maxBytes > 0 ? maxBytes : 24 * 1024 * 1024;
+            File f = new File(path);
+            if (!f.exists() || !f.isFile() || f.length() > limit) return "";
+            try (FileInputStream fis = new FileInputStream(f);
+                 ByteArrayOutputStream bos = new ByteArrayOutputStream((int) f.length())) {
+                byte[] buf = new byte[16384];
+                int n;
+                while ((n = fis.read(buf)) > 0) {
+                    bos.write(buf, 0, n);
+                }
+                return Base64.encodeToString(bos.toByteArray(), Base64.NO_WRAP);
+            } catch (Exception e) {
+                Log.w(TAG, "readFileBase64 failed: " + path, e);
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean writeTextFile(String path, String content) {
+            try {
+                File f = new File(path);
+                File p = f.getParentFile();
+                if (p != null && !p.exists()) p.mkdirs();
+                try (FileOutputStream fos = new FileOutputStream(f)) {
+                    fos.write((content != null ? content : "").getBytes(StandardCharsets.UTF_8));
+                }
+                return true;
+            } catch (Exception e) {
+                Log.w(TAG, "writeTextFile failed: " + path, e);
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean makeDir(String parentPath, String name) {
+            if (parentPath == null || name == null || name.contains("/") || name.contains("\\") || "..".equals(name)) {
+                return false;
+            }
+            try {
+                return new File(parentPath, name.trim()).mkdirs();
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean renamePath(String path, String newName) {
+            if (path == null || newName == null || newName.contains("/") || newName.contains("\\") || "..".equals(newName)) {
+                return false;
+            }
+            try {
+                File src = new File(path);
+                File dst = new File(src.getParentFile(), newName.trim());
+                return src.renameTo(dst);
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean deletePath(String path) {
+            try {
+                return deleteRecursive(new File(path));
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean copyPath(String srcPath, String destDir) {
+            try {
+                File src = new File(srcPath);
+                File dst = new File(destDir, src.getName());
+                return copyRecursive(src, dst);
+            } catch (Exception e) {
+                Log.w(TAG, "copyPath failed", e);
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean movePath(String srcPath, String destDir) {
+            try {
+                File src = new File(srcPath);
+                File dst = new File(destDir, src.getName());
+                if (src.renameTo(dst)) return true;
+                if (copyRecursive(src, dst)) return deleteRecursive(src);
+                return false;
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public String getInstalledApps() {
+            JSONArray arr = new JSONArray();
+            try {
+                PackageManager pm = getPackageManager();
+                List<PackageInfo> pkgs = pm.getInstalledPackages(PackageManager.GET_PERMISSIONS);
+                for (PackageInfo pi : pkgs) {
+                    ApplicationInfo ai = pi.applicationInfo;
+                    if (ai == null) continue;
+                    JSONObject o = new JSONObject();
+                    o.put("pkg", pi.packageName);
+                    CharSequence label = pm.getApplicationLabel(ai);
+                    o.put("name", label != null ? label.toString() : pi.packageName);
+                    o.put("ver", pi.versionName != null ? pi.versionName : "1.0");
+                    long size = 0L;
+                    if (ai.sourceDir != null) {
+                        File apk = new File(ai.sourceDir);
+                        if (apk.exists()) size = apk.length();
+                    }
+                    o.put("size", size);
+                    boolean isSystem = (ai.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+                    o.put("system", isSystem);
+                    o.put("sideload", !isSystem);
+                    o.put("disabled", !ai.enabled);
+                    JSONArray perms = new JSONArray();
+                    if (pi.requestedPermissions != null) {
+                        for (String p : pi.requestedPermissions) perms.put(p);
+                    }
+                    o.put("perms", perms);
+                    arr.put(o);
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "getInstalledApps failed", e);
+            }
+            return arr.toString();
+        }
+
+        @JavascriptInterface
+        public boolean openApp(String pkg) {
+            try {
+                PackageManager pm = getPackageManager();
+                Intent i = pm.getLeanbackLaunchIntentForPackage(pkg);
+                if (i == null) i = pm.getLaunchIntentForPackage(pkg);
+                if (i != null) {
+                    i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(i);
+                    return true;
+                }
+            } catch (Exception e) {
+                Log.w(TAG, "openApp failed: " + pkg, e);
+            }
+            return false;
+        }
+
+        @JavascriptInterface
+        public String backupApk(String pkg) {
+            try {
+                PackageManager pm = getPackageManager();
+                ApplicationInfo ai = pm.getApplicationInfo(pkg, 0);
+                PackageInfo pi = pm.getPackageInfo(pkg, 0);
+                File src = new File(ai.sourceDir);
+                File dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (dl == null || (!dl.exists() && !dl.mkdirs())) {
+                    dl = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                }
+                String safeName = pm.getApplicationLabel(ai).toString().replaceAll("[^a-zA-Z0-9._-]", "_");
+                File out = new File(dl, safeName + "_" + (pi.versionName != null ? pi.versionName : "1") + ".apk");
+                copyFileBytes(src, out);
+                return out.getAbsolutePath();
+            } catch (Exception e) {
+                Log.w(TAG, "backupApk failed: " + pkg, e);
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean installApk(String path) {
+            try {
+                File f = new File(path);
+                if (!f.exists()) return false;
+                Uri uri = OmniFileProvider.uriForFile(f);
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(uri, "application/vnd.android.package-archive");
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(i);
+                return true;
+            } catch (Exception e) {
+                Log.w(TAG, "installApk failed: " + path, e);
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "Enable Install Unknown Apps for OmniVault", Toast.LENGTH_LONG).show());
+                return false;
+            }
+        }
+    }
+
+    private String buildPermissionsJson() {
+        try {
+            JSONObject o = new JSONObject();
+            boolean storage = false;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                storage = Environment.isExternalStorageManager();
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                storage = checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+                        && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED;
+            } else {
+                storage = true;
+            }
+            boolean installApps = Build.VERSION.SDK_INT < Build.VERSION_CODES.O || getPackageManager().canRequestPackageInstalls();
+            boolean mediaVideo = Build.VERSION.SDK_INT < 33 || checkSelfPermission("android.permission.READ_MEDIA_VIDEO") == PackageManager.PERMISSION_GRANTED;
+            boolean mediaAudio = Build.VERSION.SDK_INT < 33 || checkSelfPermission("android.permission.READ_MEDIA_AUDIO") == PackageManager.PERMISSION_GRANTED;
+            boolean mediaImages = Build.VERSION.SDK_INT < 33 || checkSelfPermission("android.permission.READ_MEDIA_IMAGES") == PackageManager.PERMISSION_GRANTED;
+            boolean notifications = Build.VERSION.SDK_INT < 33 || checkSelfPermission("android.permission.POST_NOTIFICATIONS") == PackageManager.PERMISSION_GRANTED;
+            o.put("storage", storage);
+            o.put("installPackages", installApps);
+            o.put("media", mediaVideo && mediaAudio && mediaImages);
+            o.put("notifications", notifications);
+            o.put("sdk", Build.VERSION.SDK_INT);
+            return o.toString();
+        } catch (Exception e) {
+            return "{}";
+        }
+    }
+
+    private void triggerPermissionRequest() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !Environment.isExternalStorageManager()) {
+            try {
+                Intent i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            List<String> req = new ArrayList<>();
+            if (Build.VERSION.SDK_INT < 33) {
+                if (checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                    req.add(Manifest.permission.READ_EXTERNAL_STORAGE);
+                }
+                if (checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
+                    req.add(Manifest.permission.WRITE_EXTERNAL_STORAGE);
+                }
+            } else {
+                for (String p : new String[]{"android.permission.READ_MEDIA_VIDEO", "android.permission.READ_MEDIA_AUDIO", "android.permission.READ_MEDIA_IMAGES", "android.permission.POST_NOTIFICATIONS"}) {
+                    if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) req.add(p);
+                }
+            }
+            if (!req.isEmpty()) {
+                requestPermissions(req.toArray(new String[0]), PERMISSION_REQUEST);
+            } else {
+                notifyPermissionsUpdated();
+            }
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        if (requestCode == PERMISSION_REQUEST) {
+            notifyPermissionsUpdated();
+            return;
+        }
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+    }
+
+    private void notifyPermissionsUpdated() {
+        if (webView == null) return;
+        String json = buildPermissionsJson();
+        webView.evaluateJavascript("if(typeof window.__onPermissionsUpdated==='function'){window.__onPermissionsUpdated(" + JSONObject.quote(json) + ");}", null);
+    }
+
+    private void scanMediaRecursive(File dir, String kind, JSONArray out, int depth, int max) {
+        if (dir == null || !dir.isDirectory() || depth > 5 || out.length() >= max) return;
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (out.length() >= max) return;
+            if (f.getName().startsWith(".") || "Android".equals(f.getName())) continue;
+            if (f.isDirectory()) {
+                scanMediaRecursive(f, kind, out, depth + 1, max);
+            } else if (matchesKind(f.getName(), kind)) {
+                try {
+                    JSONObject o = new JSONObject();
+                    o.put("name", f.getName());
+                    o.put("path", f.getAbsolutePath());
+                    o.put("parentPath", f.getParent() != null ? f.getParent() : "");
+                    o.put("size", f.length());
+                    o.put("mtime", f.lastModified());
+                    out.put(o);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private boolean matchesKind(String name, String kind) {
+        String lower = name.toLowerCase(Locale.US);
+        if ("video".equals(kind)) return lower.matches(".*\\.(mp4|mkv|webm|mov|avi|m3u8|mpd|ts)$");
+        if ("audio".equals(kind)) return lower.matches(".*\\.(mp3|flac|wav|ogg|m4a|m4b|aac|opus)$");
+        if ("image".equals(kind)) return lower.matches(".*\\.(jpg|jpeg|png|gif|webp|bmp)$");
+        return true;
+    }
+
+    private boolean deleteRecursive(File f) {
+        if (f == null || !f.exists()) return false;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) {
+                for (File k : kids) deleteRecursive(k);
+            }
+        }
+        return f.delete();
+    }
+
+    private boolean copyRecursive(File src, File dst) throws Exception {
+        if (src.isDirectory()) {
+            if (!dst.exists() && !dst.mkdirs()) return false;
+            File[] kids = src.listFiles();
+            if (kids != null) {
+                for (File k : kids) copyRecursive(k, new File(dst, k.getName()));
+            }
+            return true;
+        }
+        copyFileBytes(src, dst);
+        return true;
+    }
+
+    private void copyFileBytes(File src, File dst) throws Exception {
+        File p = dst.getParentFile();
+        if (p != null && !p.exists()) p.mkdirs();
+        try (InputStream in = new FileInputStream(src); FileOutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[32768];
+            int n;
+            while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
         }
     }
 
@@ -494,22 +1059,49 @@ public class MainActivity extends Activity {
         final int keyCode = event.getKeyCode();
         final int action = event.getAction();
 
-        // Map Fire TV / Android TV DPAD_CENTER & Gamepad A -> standard ENTER
-        // preserving downTime/repeatCount for both short clicks and >=450ms long-press holds.
+        // Deterministic native DPAD_CENTER / Gamepad A short-press vs >=420ms long-press handler:
+        // guarantees a long press ONLY opens the context menu and never triggers a click/open beneath it.
         if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_BUTTON_A) {
-            KeyEvent enterEvent = new KeyEvent(
-                    event.getDownTime(),
-                    event.getEventTime(),
-                    action,
-                    KeyEvent.KEYCODE_ENTER,
-                    event.getRepeatCount(),
-                    event.getMetaState(),
-                    event.getDeviceId(),
-                    event.getScanCode(),
-                    event.getFlags(),
-                    event.getSource()
-            );
-            return super.dispatchKeyEvent(enterEvent);
+            if (nativeEnterPassthrough) {
+                KeyEvent enterEvent = new KeyEvent(
+                        event.getDownTime(),
+                        event.getEventTime(),
+                        action,
+                        KeyEvent.KEYCODE_ENTER,
+                        event.getRepeatCount(),
+                        event.getMetaState(),
+                        event.getDeviceId(),
+                        event.getScanCode(),
+                        event.getFlags(),
+                        event.getSource()
+                );
+                return super.dispatchKeyEvent(enterEvent);
+            }
+            if (action == KeyEvent.ACTION_DOWN) {
+                if (event.getRepeatCount() == 0) {
+                    centerHandler.removeCallbacks(centerLongPressRunnable);
+                    centerDownActive = true;
+                    centerLongFired = false;
+                    centerHandler.postDelayed(centerLongPressRunnable, 420L);
+                } else if (!centerLongFired && (event.getFlags() & KeyEvent.FLAG_LONG_PRESS) != 0) {
+                    centerHandler.removeCallbacks(centerLongPressRunnable);
+                    centerLongFired = true;
+                    webView.evaluateJavascript("window.__ovNativeMenu && window.__ovNativeMenu();", null);
+                }
+                return true;
+            }
+            if (action == KeyEvent.ACTION_UP) {
+                centerHandler.removeCallbacks(centerLongPressRunnable);
+                boolean fired = centerLongFired;
+                boolean wasDown = centerDownActive;
+                centerDownActive = false;
+                centerLongFired = false;
+                if (wasDown && !fired && (event.getFlags() & KeyEvent.FLAG_CANCELED) == 0) {
+                    webView.evaluateJavascript("window.__ovNativeOk && window.__ovNativeOk();", null);
+                }
+                return true;
+            }
+            return true;
         }
 
         // Route Back & Gamepad B through OmniVault's JS Escape stack; double-Back at Home nav exits.
@@ -673,6 +1265,8 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        centerHandler.removeCallbacks(centerLongPressRunnable);
+        centerDownActive = false;
         if (webConnectServer != null) {
             webConnectServer.stop();
             webConnectServer = null;

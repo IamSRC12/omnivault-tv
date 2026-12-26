@@ -1,13 +1,13 @@
-import { useState, type ReactNode } from "react";
-import { ArrowDownToLine, Clapperboard, Columns2, Download, HardDrive, PieChart, Play, Send, Usb } from "lucide-react";
+import { useMemo, useState, type ReactNode } from "react";
+import { ArrowDownToLine, Clapperboard, Columns2, Download, FileText, FolderOpen, HardDrive, PieChart, Play, Send, Usb } from "lucide-react";
 import { ActionMenu, Bar } from "@/components/ui";
 import { overlayOpen, useRemote } from "@/lib/dpad";
+import { getDeviceInfo, isNativeRuntime } from "@/lib/native";
 import { go, toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
-import { bump, children, vfsStore, volumeStats } from "@/lib/vfs";
-import { playVideo, resume } from "@/media/engine";
-import { fmtTime } from "@/lib/util";
-import hero from "@/assets/hero.jpg";
+import { bump, children, filesUnder, get, loadNativeDir, nativeStats, refreshNativeStorage, resolveImageUrl, vfsStore, volumeStats } from "@/lib/vfs";
+import { fmtSize, fmtTime, kindOf } from "@/lib/util";
+import { openItem, playVideo, resume } from "@/media/engine";
 
 const Ico = ({ children }: { children: ReactNode }) => (
   <svg
@@ -61,33 +61,106 @@ export const TILES: Record<string, { icon: ReactNode; run: () => void }> = {
 };
 
 function HeroCard({ compact }: { compact?: boolean }) {
-  const r = resume.use().pos.interstellar ?? { p: 4440, d: 8880 };
-  const left = Math.max(0, r.d - r.p);
-  const h = Math.floor(left / 3600);
-  const m = Math.floor((left % 3600) / 60);
+  vfsStore.use();
+  const { units } = theme.use();
+  const res = resume.use().pos;
+  const info = useMemo(() => (isNativeRuntime() ? getDeviceInfo() : null), []);
+
+  // Pick a real video/image/recent file from the device (zero fake demo titles)
+  const [imgErr, setImgErr] = useState(false);
+  const allFiles = filesUnder("internal").filter((f) => !f.hidden && !f.name.startsWith("."));
+  const recentVideo = allFiles.find((f) => kindOf(f.name) === "video");
+  const recentImage = allFiles.find((f) => kindOf(f.name) === "image" && f.size > 0 && f.size < 4 * 1024 * 1024);
+  const recentDoc = [...allFiles].sort((a, b) => b.mtime - a.mtime)[0];
+  const featured = recentVideo ?? recentImage ?? recentDoc;
+
+  if (recentVideo) {
+    const r = res[recentVideo.id] ?? { p: 0, d: 1 };
+    const left = Math.max(0, r.d - r.p);
+    return (
+      <button
+        data-autofocus
+        data-home="hero"
+        onClick={() => playVideo(recentVideo.id, r.p > 5 && r.p < r.d - 5 ? r.p : 0)}
+        className="f-card card relative h-full w-full overflow-hidden text-start !text-white focus:!border-transparent"
+        aria-label={`Play ${recentVideo.name}`}
+      >
+        <div className="absolute inset-0 bg-gradient-to-br from-[#1b1712] via-[#111216] to-[#090a0d]" />
+        <div className="absolute inset-x-0 bottom-0 h-[5.29rem] bg-[#2a2d33]/70 backdrop-blur-md" dir="ltr">
+          <div className="flex items-center justify-between ps-[1.71rem] pe-[1.93rem] pt-[1.07rem]">
+            <div className="flex min-w-0 items-center gap-[0.71rem] overflow-hidden text-[1.39rem] whitespace-nowrap text-white/65">
+              <b className="truncate font-bold text-white">{recentVideo.name.replace(/\.[^.]+$/, "")}</b>
+              {!compact && <>·<span>{fmtSize(recentVideo.size, units)}</span></>}
+              {r.p > 5 && <>·<span>{fmtTime(left)} left</span></>}
+            </div>
+            <Play className="h-[1.43rem] w-[1.43rem] shrink-0 text-white/85" fill="currentColor" />
+          </div>
+          <div className="mx-[1.71rem] mt-[0.79rem] h-[0.25rem] rounded-full bg-white/22">
+            <div className="h-full rounded-full bg-white/85" style={{ width: `${Math.min(100, (r.p / Math.max(1, r.d)) * 100)}%` }} />
+          </div>
+        </div>
+      </button>
+    );
+  }
+
   return (
     <button
       data-autofocus
       data-home="hero"
-      onClick={() => playVideo("interstellar", r.p >= r.d - 5 ? 0 : r.p)}
+      onClick={() => (featured ? openItem(featured.id, allFiles.map((f) => f.id)) : go("Files", { dir: "internal" }))}
       className="f-card card relative h-full w-full overflow-hidden text-start !text-white focus:!border-transparent"
-      aria-label={`Resume Interstellar at ${fmtTime(r.p)}`}
+      aria-label={featured ? `Open ${featured.name}` : "Browse Internal Storage"}
     >
-      <img
-        src={hero}
-        alt="Astronaut standing in a vast ocean at sunset"
-        className="absolute inset-0 h-full w-full object-cover object-[22%_55%] brightness-110"
-      />
+      {recentImage && !imgErr ? (
+        <img
+          src={resolveImageUrl(recentImage, 1280, 720)}
+          alt={recentImage.name}
+          decoding="async"
+          onError={() => setImgErr(true)}
+          className="absolute inset-0 h-full w-full object-cover brightness-90"
+        />
+      ) : (
+        <div
+          className="absolute inset-0"
+          style={{
+            background:
+              "radial-gradient(ellipse 70% 55% at 25% 20%, rgba(229,169,82,0.22), transparent 65%), linear-gradient(155deg, #16181f 0%, #0d0e13 60%, #090a0d 100%)",
+          }}
+        />
+      )}
+      {(!recentImage || imgErr) && (
+        <div className="relative flex h-full flex-col justify-between p-[2rem] pb-[6.5rem]">
+          <div className="flex items-center gap-[0.75rem] text-white/60">
+            <FolderOpen className="h-[1.6rem] w-[1.6rem] text-accent" />
+            <span className="text-[1.1rem] font-medium">
+              {info ? `${info.manufacturer} ${info.model} · Fire OS / Android ${info.release}` : "OmniVault"}
+            </span>
+          </div>
+          <div>
+            <div className="text-[2.1rem] font-bold tracking-[-0.02em] text-white">
+              {featured ? featured.name.replace(/\.[^.]+$/, "") : "Internal Storage Ready"}
+            </div>
+            <div className="mt-[0.45rem] text-[1.15rem] text-white/65">
+              {featured
+                ? `${allFiles.length} file${allFiles.length === 1 ? "" : "s"} indexed · Press OK to open`
+                : "Press OK to browse files or send from phone via Web Connect"}
+            </div>
+          </div>
+        </div>
+      )}
       <div className="absolute inset-x-0 bottom-0 h-[5.29rem] bg-[#2a2d33]/70 backdrop-blur-md" dir="ltr">
         <div className="flex items-center justify-between ps-[1.71rem] pe-[1.93rem] pt-[1.07rem]">
-          <div className="flex min-w-0 items-center gap-[0.71rem] overflow-hidden text-[1.39rem] whitespace-nowrap text-white/65">
-            <b className="font-bold text-white">Interstellar</b>·{!compact && <><span>4K HDR</span>·</>}
-            <span>{left < 5 ? "Watched" : `${h ? `${h}h ` : ""}${m}m left`}</span>
+          <div className="flex min-w-0 items-center gap-[0.71rem] overflow-hidden text-[1.39rem] whitespace-nowrap text-white/70">
+            <b className="truncate font-bold text-white">
+              {featured ? featured.name.replace(/\.[^.]+$/, "") : "Browse Files"}
+            </b>
+            {!compact && featured && <>·<span>{fmtSize(featured.size, units)}</span></>}
+            {info?.ip && <>·<span className="mono text-[1.15rem]">{info.ip}</span></>}
           </div>
-          <Play className="h-[1.43rem] w-[1.43rem] text-white/85" fill="currentColor" />
+          <FileText className="h-[1.43rem] w-[1.43rem] shrink-0 text-white/85" />
         </div>
-        <div className="mx-[1.71rem] mt-[0.79rem] h-[0.25rem] rounded-full bg-white/22">
-          <div className="h-full rounded-full bg-white/85" style={{ width: `${(r.p / r.d) * 100}%` }} />
+        <div className="mx-[1.71rem] mt-[0.79rem] h-[0.25rem] rounded-full bg-white/20">
+          <div className="h-full rounded-full bg-accent/90" style={{ width: allFiles.length ? "100%" : "18%" }} />
         </div>
       </div>
     </button>
@@ -96,20 +169,32 @@ function HeroCard({ compact }: { compact?: boolean }) {
 
 function StorageCard({ vol }: { vol: "internal" | "usb" }) {
   const { ejected } = vfsStore.use();
+  const ns = nativeStats.use();
   const { units } = theme.use();
+  const native = isNativeRuntime();
   const s = volumeStats(vol);
   const div = units === "GiB" ? 1024 ** 3 : 1e9;
-  const val = (b: number) => Math.round(b / div);
-  const pct = (s.used / s.total) * 100;
+  const fmt = (b: number) => {
+    const v = b / div;
+    return v >= 10 ? Math.round(v).toString() : v.toFixed(1);
+  };
+  const noUsb = vol === "usb" && native && !ns.hasUsb;
   const off = vol === "usb" && ejected;
+  const pct = s.total > 0 ? Math.min(100, (s.used / s.total) * 100) : 0;
+
   return (
     <button
       data-home={vol}
       onClick={() => {
+        if (native) refreshNativeStorage();
+        if (noUsb) {
+          toast("No USB drive attached");
+          return;
+        }
         if (off) {
           vfsStore.set({ ejected: false });
           bump();
-          toast("USB Drive re-mounted (exFAT)");
+          toast("USB Drive re-mounted");
         } else ui.set({ analyzer: vol });
       }}
       className="f-card card flex flex-1 flex-col justify-center ps-[1.5rem] pe-[1.5rem] text-start"
@@ -118,13 +203,13 @@ function StorageCard({ vol }: { vol: "internal" | "usb" }) {
         {vol === "internal" ? "Internal Storage" : "USB Drive"}
       </span>
       <span className="tnum mt-[0.93rem] text-[2.14rem] leading-[2.29rem] font-bold tracking-[-0.01em]" dir="ltr">
-        {off ? "Ejected" : `${val(s.used)} / ${val(s.total)} ${units}`}
+        {noUsb ? "Not attached" : off ? "Ejected" : s.total > 0 ? `${fmt(s.used)} / ${fmt(s.total)} ${units}` : "Ready"}
       </span>
       <Bar
         height={7}
         className="mt-[1.21rem]"
         segments={
-          off
+          noUsb || off || s.total <= 0
             ? []
             : vol === "internal"
               ? [{ pct: pct * 0.66 }, { pct: pct * 0.34, color: "var(--ink)" }]
@@ -132,7 +217,15 @@ function StorageCard({ vol }: { vol: "internal" | "usb" }) {
         }
       />
       <span className="mt-[0.64rem] text-[1.11rem] text-ink2">
-        <bdi>{off ? "Safe to remove · OK to remount" : `${val(s.free)} ${units} free`}</bdi>
+        <bdi>
+          {noUsb
+            ? "Plug in USB storage · OK to refresh"
+            : off
+              ? "Safe to remove · OK to remount"
+              : s.total > 0
+                ? `${fmt(s.free)} ${units} free`
+                : "Import files or connect Cloud"}
+        </bdi>
       </span>
     </button>
   );
@@ -166,12 +259,12 @@ function TransferHero() {
       <button data-autofocus onClick={() => go("Transfer")} className="f-card card flex flex-col justify-end p-[2rem] text-start">
         <Send className="mb-auto h-[3.14rem] w-[3.14rem]" />
         <span className="text-[1.71rem] font-bold">Send files to TV</span>
-        <span className="mt-[0.29rem] text-[1rem] text-ink2">Zero internet · SHA-256 resumable</span>
+        <span className="mt-[0.29rem] text-[1rem] text-ink2">Direct LAN Wi-Fi · PIN protected</span>
       </button>
       <button onClick={() => go("Downloader")} className="f-card card flex flex-col justify-end p-[2rem] text-start">
         <ArrowDownToLine className="mb-auto h-[3.14rem] w-[3.14rem]" />
         <span className="text-[1.71rem] font-bold">Downloader</span>
-        <span className="mt-[0.29rem] text-[1rem] text-ink2">Shortcodes · 32-segment engine</span>
+        <span className="mt-[0.29rem] text-[1rem] text-ink2">Live browser · Direct downloads</span>
       </button>
     </div>
   );
@@ -194,7 +287,14 @@ export default function Home() {
   );
   useRemote(
     "play",
-    () => (overlayOpen() ? (document.activeElement as HTMLElement | null)?.click() : playVideo("interstellar")),
+    () => {
+      if (overlayOpen()) (document.activeElement as HTMLElement | null)?.click();
+      else {
+        const vid = filesUnder("internal").find((f) => kindOf(f.name) === "video");
+        if (vid) playVideo(vid.id);
+        else go("Files", { dir: "internal" });
+      }
+    },
     isActive,
   );
 
@@ -223,7 +323,10 @@ export default function Home() {
         {t.tileOrder.map((name) => (
           <button
             key={name}
-            onClick={TILES[name].run}
+            onClick={() => {
+              if (isNativeRuntime() && name === "Downloads") loadNativeDir("downloads");
+              TILES[name].run();
+            }}
             className="f-card card flex flex-col items-center justify-center gap-[0.64rem]"
             style={{ borderRadius: "calc(var(--radius) - 0.21rem)" }}
           >
@@ -234,19 +337,19 @@ export default function Home() {
       </div>
       {menu && (
         <ActionMenu
-          title={menu === "hero" ? "Interstellar" : menu === "usb" ? "USB Drive" : "Internal Storage"}
+          title={menu === "hero" ? (get("internal")?.name ?? "OmniVault") : menu === "usb" ? "USB Drive" : "Internal Storage"}
           onClose={() => setMenu(null)}
           items={
             menu === "hero"
               ? [
-                  { label: "Resume", icon: <Play size={16} />, run: () => playVideo("interstellar") },
-                  { label: "Play from start", icon: <Play size={16} />, run: () => playVideo("interstellar", 0) },
-                  { label: "Show in Files", run: () => go("Files", { dir: "movies" }) },
+                  { label: "Browse Internal Storage", icon: <FolderOpen size={16} />, run: () => go("Files", { dir: "internal" }) },
+                  { label: "Open Downloads", icon: <Download size={16} />, run: () => go("Files", { dir: "downloads" }) },
+                  { label: "Storage Manager", icon: <PieChart size={16} />, run: () => ui.set({ analyzer: "internal" }) },
                 ]
               : [
-                  { label: "Storage Analyzer", icon: <PieChart size={16} />, run: () => ui.set({ analyzer: menu }) },
+                  { label: "Storage Manager", icon: <PieChart size={16} />, run: () => ui.set({ analyzer: menu }) },
                   { label: "Browse files", icon: <HardDrive size={16} />, run: () => go("Files", { dir: menu }) },
-                  ...(menu === "usb"
+                  ...(menu === "usb" && !isNativeRuntime()
                     ? [
                         {
                           label: "Safe Eject",

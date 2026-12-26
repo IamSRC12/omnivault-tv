@@ -1,8 +1,8 @@
 <div align="center">
 
-<img src="assets/banner.svg" alt="OmniVault TV" width="100%" />
+<img src="assets/banner.svg" alt="OmniVault" width="100%" />
 
-**A 10-foot, offline-first file manager, media player, encrypted vault, and transfer suite built for Fire TV and Android TV — compiled to a single self-contained bundle with real client-side engines.**
+**A 10-foot, offline-first file manager, media player, encrypted vault, in-app browser, and LAN transfer suite built for Fire TV and Android TV — with zero demo data, real native filesystem/app integration, and real client-side engines.**
 
 <p>
   <img src="https://img.shields.io/badge/TypeScript-5.9-3178C6?style=flat-square&logo=typescript&logoColor=white" alt="TypeScript" />
@@ -14,13 +14,37 @@
   <a href="https://github.com/IamSRC12/omnivault-tv/actions/workflows/ci.yml"><img src="https://github.com/IamSRC12/omnivault-tv/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
 </p>
 
-[Quick Start](#quick-start) · [Download Release](https://github.com/IamSRC12/omnivault-tv/releases/latest) · [Architecture](#architecture) · [Remote Controls](#laptop-as-tv-remote) · [Engines](#real-client-side-engines)
+[Screenshots](#screenshots) · [Quick Start](#quick-start) · [Download Release](https://github.com/IamSRC12/omnivault-tv/releases/latest) · [Architecture](#architecture) · [Remote Controls](#laptop-as-tv-remote) · [Engines](#real-client-side-engines)
 
 </div>
 
 ---
 
-## Why OmniVault TV
+## Screenshots
+
+Captured directly from a live **Amazon Fire TV Stick (`AFTSS`, 1920×1080)**:
+
+| Home | Files & Multi-Select |
+|---|---|
+| ![OmniVault Home](docs/screenshots/home.png) | ![OmniVault Files Multi-Select](docs/screenshots/files-multiselect.png) |
+
+| Native Long-Press Context Menu | PDF Viewer (Original / Night, Fitted, ◀/▶ Paging) |
+|---|---|
+| ![OmniVault Context Menu](docs/screenshots/context-menu.png) | ![OmniVault PDF Viewer](docs/screenshots/pdf-viewer.png) |
+
+| Music Player (Auto-Detect + 10-Band EQ + Volume) | Storage Analyzer (Largest → Smallest) |
+|---|---|
+| ![OmniVault Music Player](docs/screenshots/music-player.png) | ![OmniVault Storage Analyzer](docs/screenshots/storage-analyzer.png) |
+
+| Web Connect (LAN HTTP `:8088` + QR + Two-Step PIN) | In-App Browser (Overscan Safe + `≡` Menu + Scroll Mode) |
+|---|---|
+| ![OmniVault Web Connect](docs/screenshots/web-connect.png) | ![OmniVault Browser](docs/screenshots/browser.png) |
+
+| Apps Manager (Real Permissions & Backup) | Permissions (Fire OS / Android) |
+|---|---|
+| ![OmniVault Apps Manager](docs/screenshots/apps.png) | ![OmniVault Permissions](docs/screenshots/settings-permissions.png) |
+
+## Why OmniVault
 
 Most TV file managers bury basic actions behind mouse-only dialogs, ads, cloud trackers, or laggy blur effects that choke 2 GB Fire TV sticks. OmniVault TV takes the opposite route: **everything runs locally in a single HTML bundle**, every screen is designed for D-Pad navigation from 10 feet away, and heavy file operations use real in-browser cryptographic, database, archive, and PDF engines instead of fake stubs.
 
@@ -141,15 +165,15 @@ Zero mock parsers or remote APIs — all heavy lifting happens locally in TypeSc
 
 ## Quick Start
 
-### Option 1 — Download the Release (`OmniVault-TV.apk` & `start.bat`)
+### Option 1 — Download the Release (`OmniVault.apk`)
 
-Grab the latest pre-built assets from **[Releases → `v2.0.0`](https://github.com/IamSRC12/omnivault-tv/releases/tag/v2.0.0)**.
+Grab the latest pre-built APK from **[Releases → `v1`](https://github.com/IamSRC12/omnivault-tv/releases/tag/v1)**.
 
 #### Sideload onto Fire TV / Android TV via ADB
 
 ```bash
 adb connect <YOUR_TV_IP>:5555
-adb install -r OmniVault-TV.apk
+adb install -r OmniVault.apk
 ```
 
 Launch **OmniVault** from your TV app drawer (declared with both `LEANBACK_LAUNCHER` and `LAUNCHER` intents; `touchscreen`, `wifi`, and `leanback` are marked optional so it installs cleanly on Fire TV Stick, Android TV, Ethernet-only boxes, phones, and emulators).

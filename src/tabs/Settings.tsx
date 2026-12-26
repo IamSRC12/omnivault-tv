@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, Check, Download, Gamepad2, LayoutGrid, Lock, Palette, PieChart, Upload } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Download, Gamepad2, LayoutGrid, Lock, Palette, PieChart, ShieldCheck, Upload } from "lucide-react";
 import { AnalyzerBody } from "@/components/Analyzer";
 import { Btn, Modal, PinPad, Seg, Toggle } from "@/components/ui";
+import { getDeviceInfo, getPermissions, isNativeRuntime, openInstallUnknownAppsSettings, openNativeAppSettings, requestNativePermissions, type NativePermissions } from "@/lib/native";
 import { toast, ui } from "@/lib/store";
 import {
   applyPreset,
@@ -155,7 +156,9 @@ function Appearance() {
 function FpsGuard() {
   const [fps, setFps] = useState(60);
   const mode = theme.use().surfaceMode;
+  const active = ui.use().tab === "Settings";
   useEffect(() => {
+    if (!active) return;
     let frames = 0;
     let start = performance.now();
     let low = 0;
@@ -177,7 +180,7 @@ function FpsGuard() {
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, []);
+  }, [active]);
   return <div className="mono mt-2 text-[0.82rem] text-muted">{fps} fps · {mode === "glass" ? "FPS guard armed (< 30 fps falls back to Mica)" : "stable surfaces"}</div>;
 }
 
@@ -322,13 +325,73 @@ function Backup() {
   );
 }
 
+function PermissionsSection() {
+  const [perms, setPerms] = useState<NativePermissions | null>(() => getPermissions());
+  const info = getDeviceInfo();
+  useEffect(() => {
+    const refresh = () => setPerms(getPermissions());
+    const prev = window.__onPermissionsUpdated;
+    window.__onPermissionsUpdated = (json) => {
+      try {
+        setPerms(JSON.parse(json) as NativePermissions);
+      } catch {
+        refresh();
+      }
+      prev?.(json);
+    };
+    return () => {
+      window.__onPermissionsUpdated = prev;
+    };
+  }, []);
+  const row = (label: string, desc: string, ok: boolean, action?: () => void) => (
+    <div className="flex items-center justify-between gap-4 border-b border-line py-2.5">
+      <div>
+        <div className="text-[1rem] font-semibold">{label}</div>
+        <div className="text-[0.82rem] text-muted">{desc}</div>
+      </div>
+      <div className="flex items-center gap-2">
+        <span className={`rounded-full px-2.5 py-0.5 text-[0.78rem] font-bold ${ok ? "bg-emerald-500/20 text-emerald-300" : "bg-accent/20 text-accent"}`}>
+          {ok ? "Granted" : "Required"}
+        </span>
+        {!ok && action && <Btn sm kind="solid" onClick={action}>Grant</Btn>}
+      </div>
+    </div>
+  );
+  return (
+    <div className="space-y-4">
+      <Block title="Device">
+        <div className="mono text-[0.9rem] text-ink2" dir="ltr">
+          {info ? `${info.manufacturer} ${info.model} · Fire OS / Android ${info.release} (API ${info.sdk}) · ${info.ip || "No LAN IP"}` : "Running in laptop web mode (native Fire TV permissions apply inside the APK)"}
+        </div>
+      </Block>
+      <Block title="Android / Fire TV Permissions">
+        {isNativeRuntime() && perms ? (
+          <div>
+            {row("Storage & Files", "Read, browse, copy, move, delete & save downloads on /sdcard/", perms.storage, requestNativePermissions)}
+            {row("Install Unknown Apps", "Sideload downloaded .apk files directly from OmniVault", perms.installPackages, openInstallUnknownAppsSettings)}
+            {row("Media Access", "Scan only your opted-in Movies, Music & Pictures folders", perms.media, requestNativePermissions)}
+            {row("Notifications", "Transfer & download completion alerts (Android 13+)", perms.notifications, requestNativePermissions)}
+            <div className="mt-4 flex flex-wrap gap-2">
+              <Btn kind="primary" onClick={requestNativePermissions}><ShieldCheck size={14} /> Grant All Permissions</Btn>
+              <Btn onClick={openInstallUnknownAppsSettings}>Install Unknown Apps Settings</Btn>
+              <Btn onClick={openNativeAppSettings}>Open Fire TV App Settings</Btn>
+            </div>
+          </div>
+        ) : (
+          <div className="text-[0.92rem] text-ink2">Install OmniVault-TV.apk on your Fire TV Stick or Android TV to manage real runtime permissions.</div>
+        )}
+      </Block>
+    </div>
+  );
+}
+
 const SECTIONS = [
-  ["Appearance", Palette], ["Home & Layout", LayoutGrid], ["Storage Analyzer", PieChart], ["Display & Remote", Gamepad2], ["Security", Lock], ["Import / Export", Download],
+  ["Appearance", Palette], ["Home & Layout", LayoutGrid], ["Storage Analyzer", PieChart], ["Permissions", ShieldCheck], ["Display & Remote", Gamepad2], ["Security", Lock], ["Import / Export", Download],
 ] as const;
 
 export default function Settings({ onLock }: { onLock: () => void }) {
   const { params, nonce } = ui.use();
-  const [sec, setSec] = useState<string>("Appearance");
+  const [sec, setSec] = useState<string>(isNativeRuntime() ? "Permissions" : "Appearance");
   useEffect(() => {
     if (params.view) setSec(params.view);
   }, [nonce]);
@@ -345,6 +408,7 @@ export default function Settings({ onLock }: { onLock: () => void }) {
         {sec === "Appearance" && <Appearance />}
         {sec === "Home & Layout" && <LayoutSection />}
         {sec === "Storage Analyzer" && <AnalyzerBody initial="internal" />}
+        {sec === "Permissions" && <PermissionsSection />}
         {sec === "Display & Remote" && <Display />}
         {sec === "Security" && <Security onLock={onLock} />}
         {sec === "Import / Export" && <Backup />}

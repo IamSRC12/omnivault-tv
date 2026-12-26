@@ -72,6 +72,24 @@
   }
   [data-surface="mica"] .glass { backdrop-filter: blur(12px); }
   [data-surface="oled"] .glass { backdrop-filter: none; background: var(--solid); box-shadow: none; }
+  /* Native Fire TV performance mode: eliminate expensive per-frame GPU backdrop blurs */
+  .ov-root[data-native="true"] .glass,
+  .ov-root[data-native="true"] .backdrop-blur-md {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+    background: rgba(20, 22, 28, 0.94);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  }
+  .ov-root[data-native="true"] .f-card {
+    transition: transform 0.09s ease;
+  }
+  .ov-root[data-native="true"] .f-card:focus {
+    box-shadow: 0 0 0 2.5px var(--ring);
+  }
+  .ov-root[data-native="true"] .btn,
+  .ov-root[data-native="true"] .f-row {
+    transition: none;
+  }
 
   /* TV focus system */
   .f-card {

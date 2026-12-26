@@ -292,12 +292,14 @@ class PdfBoundary extends Component<{ children: ReactNode }, { failed: boolean }
   }
 }
 function PdfPages({ n }: { n: VNode }) {
+  const wrap = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const [doc, setDoc] = useState<pdfjs.PDFDocumentProxy | null>(null);
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(1);
-  const [mode, setMode] = useState<"Day" | "Night" | "Sepia" | "Invert">("Day");
+  const [mode, setMode] = useState<"Original" | "Night">("Original");
   const [failed, setFailed] = useState(false);
+  const [boxSize, setBoxSize] = useState({ w: 1200, h: 640 });
   useEffect(() => {
     let dead = false;
     (async () => {
@@ -319,6 +321,45 @@ function PdfPages({ n }: { n: VNode }) {
     };
   }, [n.id]);
   useEffect(() => {
+    const el = wrap.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 10 && r.height > 10) setBoxSize({ w: r.width - 24, h: r.height - 24 });
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  useEffect(() => {
+    if (!doc) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "ArrowRight") {
+        setPage((p) => {
+          if (p < doc.numPages) {
+            e.preventDefault();
+            e.stopPropagation();
+            return p + 1;
+          }
+          return p;
+        });
+      } else if (e.key === "ArrowLeft") {
+        setPage((p) => {
+          if (p > 1) {
+            e.preventDefault();
+            e.stopPropagation();
+            return p - 1;
+          }
+          return p;
+        });
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [doc]);
+  useEffect(() => {
     let task: pdfjs.RenderTask | null = null;
     let dead = false;
     doc
@@ -326,10 +367,15 @@ function PdfPages({ n }: { n: VNode }) {
       .then((p) => {
         const c = canvas.current;
         if (!c || dead) return;
-        const vp = p.getViewport({ scale: zoom * 1.5 });
-        c.width = vp.width;
-        c.height = vp.height;
-        c.style.width = `${vp.width / 1.6}px`;
+        const base = p.getViewport({ scale: 1 });
+        const fit = Math.min(boxSize.w / base.width, boxSize.h / base.height);
+        const cssScale = Math.max(0.25, fit * zoom);
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const vp = p.getViewport({ scale: cssScale * dpr });
+        c.width = Math.floor(vp.width);
+        c.height = Math.floor(vp.height);
+        c.style.width = `${Math.floor(base.width * cssScale)}px`;
+        c.style.height = `${Math.floor(base.height * cssScale)}px`;
         task = p.render({ canvas: c, viewport: vp });
         task.promise.catch(() => {});
       })
@@ -340,21 +386,22 @@ function PdfPages({ n }: { n: VNode }) {
       dead = true;
       task?.cancel();
     };
-  }, [doc, page, zoom]);
+  }, [doc, page, zoom, boxSize]);
   if (failed) return <Fallback />;
-  const filter = { Day: "none", Night: "invert(.9) hue-rotate(180deg)", Sepia: "sepia(.65) brightness(.95)", Invert: "invert(1)" }[mode];
+  const filter = mode === "Night" ? "invert(.9) hue-rotate(180deg)" : "none";
   return (
     <div className="flex h-full flex-col gap-3">
       <div className="flex items-center gap-2">
         <Btn sm disabled={page <= 1} onClick={() => setPage(page - 1)}><ChevronLeft size={14} /> Page</Btn>
         <span className="mono text-[0.93rem]">{page} / {doc?.numPages ?? "…"}</span>
         <Btn sm data-autofocus disabled={!doc || page >= doc.numPages} onClick={() => setPage(page + 1)}>Page <ChevronRight size={14} /></Btn>
-        <Btn sm onClick={() => setZoom(Math.max(0.6, zoom - 0.2))} aria-label="Zoom out"><ZoomOut size={14} /></Btn>
-        <Btn sm onClick={() => setZoom(Math.min(2.4, zoom + 0.2))} aria-label="Zoom in"><ZoomIn size={14} /></Btn>
+        <Btn sm onClick={() => setZoom(Math.max(0.6, +(zoom - 0.2).toFixed(1)))} aria-label="Zoom out"><ZoomOut size={14} /></Btn>
+        <Btn sm onClick={() => setZoom(Math.min(2.4, +(zoom + 0.2).toFixed(1)))} aria-label="Zoom in"><ZoomIn size={14} /></Btn>
+        <span className="ms-2 text-[0.78rem] text-muted">◀ / ▶ turn pages</span>
         <span className="flex-1" />
-        <Seg value={mode} options={["Day", "Night", "Sepia", "Invert"] as const} onChange={setMode} />
+        <Seg value={mode} options={["Original", "Night"] as const} onChange={setMode} />
       </div>
-      <div className="card min-h-0 flex-1 overflow-auto p-4">
+      <div ref={wrap} className="card flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
         <canvas ref={canvas} className="mx-auto block rounded" style={{ filter }} />
       </div>
     </div>

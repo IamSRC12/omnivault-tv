@@ -186,6 +186,7 @@ let holdFired = false;
 let holdTarget: HTMLElement | null = null;
 let allowShortClick = false;
 let suppressClickUntil = 0;
+let suppressAllClicks = false;
 
 function clearHold() {
   if (holdTimer !== null) {
@@ -205,23 +206,27 @@ function startEnterHold(el: HTMLElement | null) {
   holdFired = false;
   holdTarget = el;
   holdStart = performance.now();
-  const updateRect = () => {
-    const r = el && visible(el) ? el.getBoundingClientRect() : null;
-    return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height } : null;
-  };
-  const tick = () => {
-    if (!holdTarget) return;
-    const elapsed = performance.now() - holdStart;
-    const p = Math.min(1, elapsed / HOLD_MS);
-    if (elapsed > 110) {
-      holdHud.set({ active: true, progress: p, rect: updateRect() });
-    }
-    if (p < 1) holdRaf = window.requestAnimationFrame(tick);
-  };
-  holdRaf = window.requestAnimationFrame(tick);
+  const isNative = typeof window !== "undefined" && Boolean(window.OmniVaultNative?.isNative?.());
+  if (!isNative) {
+    const updateRect = () => {
+      const r = el && visible(el) ? el.getBoundingClientRect() : null;
+      return r ? { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height } : null;
+    };
+    const tick = () => {
+      if (!holdTarget) return;
+      const elapsed = performance.now() - holdStart;
+      const p = Math.min(1, elapsed / HOLD_MS);
+      if (elapsed > 110) {
+        holdHud.set({ active: true, progress: p, rect: updateRect() });
+      }
+      if (p < 1) holdRaf = window.requestAnimationFrame(tick);
+    };
+    holdRaf = window.requestAnimationFrame(tick);
+  }
   holdTimer = window.setTimeout(() => {
     holdFired = true;
-    suppressClickUntil = performance.now() + 250;
+    suppressAllClicks = true;
+    suppressClickUntil = performance.now() + 900;
     clearHold();
     // Open contextual ActionMenu for the focused item
     callRemote("menu");
@@ -272,17 +277,21 @@ export function handleKeyPressCapture(e: KeyboardEvent) {
 }
 
 export function handleKeyboardClickGuard(e: MouseEvent) {
-  // Block any browser-generated Enter activation (detail === 0) while a hold is active or just fired menu
-  if (e.detail === 0 && !allowShortClick && (holdTarget !== null || performance.now() < suppressClickUntil)) {
+  // Block any synthetic/delayed click triggered while a long-press hold is active or right after menu fired
+  if (!allowShortClick && (holdTarget !== null || (suppressAllClicks && performance.now() < suppressClickUntil))) {
     e.preventDefault();
     e.stopPropagation();
+    e.stopImmediatePropagation?.();
+  }
+  if (suppressAllClicks && performance.now() >= suppressClickUntil) {
+    suppressAllClicks = false;
   }
 }
 
 export function handleKeyUp(e: KeyboardEvent) {
   if (e.key !== "Enter") return;
   const el = document.activeElement;
-  if (isNativeEnter(el) && holdTarget === null) return;
+  if (isNativeEnter(el) && holdTarget === null && !suppressAllClicks) return;
   if (holdTarget !== null) {
     e.preventDefault();
     e.stopPropagation();
@@ -398,6 +407,55 @@ export function pressRemote(key: string) {
   }
   const ev = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
   target.dispatchEvent(ev);
+}
+
+export function isNativeEnterActive(el: Element | null = document.activeElement): boolean {
+  return isText(el) || isNativeEnter(el);
+}
+
+export function installNativeRemoteHooks() {
+  if (typeof window === "undefined") return () => {};
+  const syncPassthrough = () => {
+    try {
+      window.OmniVaultNative?.setNativeEnterPassthrough?.(isNativeEnterActive(document.activeElement));
+    } catch {
+      /* ignore */
+    }
+  };
+  window.__ovNativeOk = () => {
+    const el = document.activeElement as HTMLElement | null;
+    if (isNativeEnterActive(el)) {
+      pressRemote("Enter");
+      return;
+    }
+    if (el && el !== document.body && el.isConnected) {
+      ui.set({ lastInput: "key" });
+      allowShortClick = true;
+      try {
+        el.click();
+      } finally {
+        allowShortClick = false;
+      }
+    }
+    syncPassthrough();
+  };
+  window.__ovNativeMenu = () => {
+    clearHold();
+    suppressAllClicks = true;
+    suppressClickUntil = performance.now() + 900;
+    ui.set({ lastInput: "key" });
+    callRemote("menu");
+    setTimeout(syncPassthrough, 40);
+  };
+  document.addEventListener("focusin", syncPassthrough, true);
+  document.addEventListener("focusout", syncPassthrough, true);
+  syncPassthrough();
+  return () => {
+    document.removeEventListener("focusin", syncPassthrough, true);
+    document.removeEventListener("focusout", syncPassthrough, true);
+    delete window.__ovNativeOk;
+    delete window.__ovNativeMenu;
+  };
 }
 
 export function pressRemoteMenu() {

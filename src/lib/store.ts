@@ -10,6 +10,14 @@ export function createStore<T extends object>(init: T) {
   };
   const set = (patch: Partial<T> | ((s: T) => Partial<T>)) => {
     const p = typeof patch === "function" ? (patch as (s: T) => Partial<T>)(state) : patch;
+    let changed = false;
+    for (const k in p) {
+      if (!Object.is(state[k], p[k])) {
+        changed = true;
+        break;
+      }
+    }
+    if (!changed) return;
     state = { ...state, ...p };
     subs.forEach((f) => f());
   };

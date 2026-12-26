@@ -42,7 +42,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class WebConnectServer {
 
     private static final String TAG = "OmniVaultWebConnect";
-    private static final int DEFAULT_PORT = 8080;
+    private static final int DEFAULT_PORT = 8088;
     private static final int MAX_HEADER_BYTES = 64 * 1024;
     private static final long MAX_UPLOAD_BYTES = 512L * 1024L * 1024L;
     private static final int IO_BUFFER_SIZE = 16 * 1024;
@@ -75,15 +75,34 @@ public class WebConnectServer {
     public synchronized String start(String pin, int port, int idleSec) {
         stopInternal("restart", false);
 
-        int resolvedPort = (port >= 1024 && port <= 65535) ? port : DEFAULT_PORT;
+        int basePort = (port >= 1024 && port <= 65520) ? port : DEFAULT_PORT;
         this.activePin = pin != null ? pin.trim() : "";
-        this.activePort = resolvedPort;
         this.idleTimeoutMs = idleSec > 0 ? idleSec * 1000L : 0L;
 
+        ServerSocket ss = null;
+        int resolvedPort = basePort;
+        IOException lastErr = null;
+        for (int candidate = basePort; candidate < basePort + 15; candidate++) {
+            try {
+                ServerSocket attempt = new ServerSocket();
+                attempt.setReuseAddress(true);
+                attempt.bind(new InetSocketAddress("0.0.0.0", candidate));
+                ss = attempt;
+                resolvedPort = candidate;
+                break;
+            } catch (IOException e) {
+                lastErr = e;
+                Log.w(TAG, "Port " + candidate + " busy, trying next: " + e.getMessage());
+            }
+        }
+        if (ss == null) {
+            Log.e(TAG, "Failed to bind Web Connect server near port " + basePort, lastErr);
+            stopInternal("error", false);
+            return "";
+        }
+
         try {
-            ServerSocket ss = new ServerSocket();
-            ss.setReuseAddress(true);
-            ss.bind(new InetSocketAddress("0.0.0.0", resolvedPort));
+            this.activePort = resolvedPort;
             this.serverSocket = ss;
             this.running.set(true);
             this.lastActivityMs.set(System.currentTimeMillis());
@@ -109,8 +128,8 @@ public class WebConnectServer {
             String url = "http://" + ip + ":" + resolvedPort;
             Log.i(TAG, "Started Web Connect server at " + url);
             return url;
-        } catch (IOException e) {
-            Log.e(TAG, "Failed to start Web Connect server on port " + resolvedPort, e);
+        } catch (Exception e) {
+            Log.e(TAG, "Failed to start Web Connect threads", e);
             stopInternal("error", false);
             return "";
         }
@@ -155,6 +174,10 @@ public class WebConnectServer {
     }
 
     public File getDownloadDir() {
+        File pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        if (pub != null && (pub.exists() || pub.mkdirs()) && pub.canWrite()) {
+            return pub;
+        }
         File ext = appContext.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
         File dir = ext != null ? ext : new File(appContext.getFilesDir(), "downloads");
         if (!dir.exists()) {
@@ -245,6 +268,22 @@ public class WebConnectServer {
                 json.put("port", activePort);
                 json.put("pinRequired", !activePin.isEmpty());
                 sendJson(out, 200, "OK", json.toString());
+                return;
+            }
+
+            if ("GET".equals(method) && "/verify-pin".equals(path)) {
+                String candidate = headers.get("x-pin");
+                if (candidate == null) candidate = queryParams.get("pin");
+                if (verifyPin(candidate)) {
+                    touchActivity();
+                    JSONObject json = new JSONObject();
+                    json.put("ok", true);
+                    json.put("connected", true);
+                    json.put("device", "OmniVault TV");
+                    sendJson(out, 200, "OK", json.toString());
+                } else {
+                    sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"Incorrect PIN — check your TV screen\"}");
+                }
                 return;
             }
 
@@ -786,18 +825,41 @@ public class WebConnectServer {
                 + "</style></head><body><div class='card'>"
                 + "<div class='brand'><span class='dot'></span><h1>OmniVault Web Connect</h1></div>"
                 + "<div class='sub'>Send files straight to your TV &middot; http://" + ip + ":" + port + "</div>"
+                + "<div id='stepPin'>"
                 + "<label for='pin'>TV PIN</label>"
                 + "<input id='pin' type='text' inputmode='numeric' maxlength='12' placeholder='Enter PIN' autocomplete='off'>"
+                + "<button id='connect'>Connect to TV</button>"
+                + "<div class='status' id='pinStatus'></div>"
+                + "</div>"
+                + "<div id='stepUpload' style='display:none'>"
+                + "<div style='display:flex;align-items:center;justify-content:space-between;background:#10231A;border:1px solid #26593F;border-radius:10px;padding:10px 14px;margin-bottom:16px'>"
+                + "<span style='color:#5BD18A;font-weight:700;font-size:13px'>&#10003; Connected to OmniVault TV</span>"
+                + "<a href='#' id='disconnect' style='color:#A5ADBE;font-size:12px;text-decoration:none'>Disconnect</a>"
+                + "</div>"
                 + "<div class='drop' id='drop'><strong>Choose or drop files</strong><span>Videos, APKs, subtitles, ZIPs, PDFs &mdash; up to 512 MB each</span>"
                 + "<input id='file' type='file' multiple hidden></div>"
                 + "<button id='send' disabled>Upload to TV</button>"
                 + "<div class='bar' id='bar'><div class='fill' id='fill'></div></div>"
                 + "<div class='status' id='status'></div>"
                 + "<div class='list' id='list'></div>"
+                + "</div>"
                 + "</div><script>"
-                + "var drop=document.getElementById('drop'),inp=document.getElementById('file'),pin=document.getElementById('pin'),"
+                + "var stepPin=document.getElementById('stepPin'),stepUp=document.getElementById('stepUpload'),"
+                + "connBtn=document.getElementById('connect'),pinSt=document.getElementById('pinStatus'),disc=document.getElementById('disconnect'),"
+                + "drop=document.getElementById('drop'),inp=document.getElementById('file'),pin=document.getElementById('pin'),"
                 + "btn=document.getElementById('send'),bar=document.getElementById('bar'),fill=document.getElementById('fill'),"
-                + "st=document.getElementById('status'),list=document.getElementById('list'),files=[];"
+                + "st=document.getElementById('status'),list=document.getElementById('list'),files=[],verifiedPin='';"
+                + "var qsPin=new URLSearchParams(window.location.search||'').get('pin');"
+                + "if(qsPin){pin.value=qsPin;}"
+                + "function doConnect(){var v=pin.value.trim();if(!v){pinSt.className='status err';pinSt.textContent='Enter the 4-digit PIN shown on your TV';return;}"
+                + "connBtn.disabled=true;pinSt.className='status';pinSt.textContent='Connecting...';"
+                + "fetch('/verify-pin?pin='+encodeURIComponent(v)).then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};});})"
+                + ".then(function(res){connBtn.disabled=false;if(res.ok){verifiedPin=v;stepPin.style.display='none';stepUp.style.display='block';pinSt.textContent='';}"
+                + "else{pinSt.className='status err';pinSt.textContent=res.d.error||'Incorrect PIN';}})"
+                + ".catch(function(){connBtn.disabled=false;pinSt.className='status err';pinSt.textContent='Connection failed';});}"
+                + "connBtn.onclick=doConnect;"
+                + "pin.onkeydown=function(e){if(e.key==='Enter')doConnect();};"
+                + "disc.onclick=function(e){e.preventDefault();verifiedPin='';stepUp.style.display='none';stepPin.style.display='block';st.textContent='';list.innerHTML='';files=[];inp.value='';btn.disabled=true;};"
                 + "function fmt(n){if(n<1024)return n+' B';if(n<1048576)return (n/1024).toFixed(1)+' KB';return (n/1048576).toFixed(1)+' MB';}"
                 + "function render(){list.innerHTML=files.map(function(f){return '<div>&bull; '+f.name.replace(/</g,'&lt;')+' ('+fmt(f.size)+')</div>';}).join('');btn.disabled=files.length===0;}"
                 + "drop.onclick=function(){inp.click();};"
@@ -810,7 +872,7 @@ public class WebConnectServer {
                 + "for(var i=0;i<files.length;i++){var f=files[i];st.className='status';st.textContent='Uploading '+f.name+' ('+(i+1)+'/'+files.length+')...';"
                 + "var res=await new Promise(function(resolve){"
                 + "var x=new XMLHttpRequest();x.open('POST','/upload',true);"
-                + "x.setRequestHeader('X-Pin',pin.value.trim());"
+                + "x.setRequestHeader('X-Pin',verifiedPin||pin.value.trim());"
                 + "x.setRequestHeader('X-Filename',encodeURIComponent(f.name));"
                 + "x.setRequestHeader('Content-Type','application/octet-stream');"
                 + "x.upload.onprogress=function(e){if(e.lengthComputable){fill.style.width=Math.round((e.loaded/e.total)*100)+'%';}};"

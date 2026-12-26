@@ -2,9 +2,11 @@ package app.omnivault.tv;
 
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.app.DownloadManager;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Color;
@@ -47,6 +49,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.ByteArrayInputStream;
@@ -55,8 +58,10 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -135,6 +140,18 @@ public class BrowserActivity extends Activity {
     private EditText urlInput;
     private Button adBlockBtn;
     private Button cursorBtn;
+    private static class DownloadEntry {
+        String name;
+        String path;
+        long totalBytes;
+        long downloadedBytes;
+        String status; // "downloading" | "done" | "failed"
+    }
+
+    private LinearLayout dlBanner;
+    private TextView dlBannerText;
+    private final List<DownloadEntry> downloadHistory = new ArrayList<>();
+    private int lastProgressShown = -1;
     private View customView;
     private WebChromeClient.CustomViewCallback customViewCallback;
     private ValueCallback<Uri[]> filePathCallback;
@@ -142,12 +159,16 @@ public class BrowserActivity extends Activity {
     private final AtomicInteger blockedCount = new AtomicInteger(0);
     private boolean adBlockEnabled = true;
     private boolean cursorMode = true;
+    private boolean scrollMode = false;
     private boolean authMode = false;
+    private int overscanPct = 4;
 
     private float cursorX = 0f;
     private float cursorY = 0f;
     private int cursorRepeat = 0;
     private long lastBlockedUiUpdateMs = 0L;
+    private long lastOkDownMs = 0L;
+    private SharedPreferences prefs;
 
     @SuppressLint("SetJavaScriptEnabled")
     @SuppressWarnings("deprecation")
@@ -167,6 +188,8 @@ public class BrowserActivity extends Activity {
         Intent intent = getIntent();
         String initialUrl = normalizeUrl(intent != null ? intent.getStringExtra(EXTRA_URL) : null);
         authMode = intent != null && intent.getBooleanExtra(EXTRA_AUTH_MODE, false);
+        prefs = getSharedPreferences("ov_browser", MODE_PRIVATE);
+        overscanPct = prefs.getInt("overscan_pct", 4);
 
         rootLayout = new FrameLayout(this);
         rootLayout.setBackgroundColor(BG_OBSIDIAN);
@@ -174,6 +197,7 @@ public class BrowserActivity extends Activity {
         mainColumn = new LinearLayout(this);
         mainColumn.setOrientation(LinearLayout.VERTICAL);
         mainColumn.setBackgroundColor(BG_OBSIDIAN);
+        applyOverscanPadding();
 
         topBar = buildTopBar();
         mainColumn.addView(topBar, new LinearLayout.LayoutParams(
@@ -212,6 +236,31 @@ public class BrowserActivity extends Activity {
 
         mainColumn.addView(webContainer, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // Persistent download indicator bar showing active download + exact save path
+        dlBanner = new LinearLayout(this);
+        dlBanner.setOrientation(LinearLayout.HORIZONTAL);
+        dlBanner.setGravity(Gravity.CENTER_VERTICAL);
+        dlBanner.setBackgroundColor(Color.parseColor("#181A22"));
+        dlBanner.setPadding(dp(12), dp(8), dp(12), dp(8));
+        dlBanner.setVisibility(View.GONE);
+        dlBannerText = new TextView(this);
+        dlBannerText.setTextColor(AMBER);
+        dlBannerText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        dlBannerText.setSingleLine(true);
+        dlBannerText.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        dlBanner.addView(dlBannerText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        Button dlDismiss = makeBarButton("Downloads");
+        dlDismiss.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        dlDismiss.setPadding(dp(8), 0, dp(8), 0);
+        dlDismiss.setOnClickListener(v -> showDownloadsDialog());
+        dlBanner.addView(dlDismiss, barBtnLp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(6)));
+        Button dlHide = makeBarButton("\u00D7");
+        dlHide.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        dlHide.setOnClickListener(v -> dlBanner.setVisibility(View.GONE));
+        dlBanner.addView(dlHide, barBtnLp(dp(32), 0));
+        mainColumn.addView(dlBanner, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         rootLayout.addView(mainColumn, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
@@ -293,6 +342,11 @@ public class BrowserActivity extends Activity {
         LinearLayout.LayoutParams urlLp = new LinearLayout.LayoutParams(0, dp(34), 1f);
         urlLp.rightMargin = dp(6);
         bar.addView(urlInput, urlLp);
+
+        Button menuBtn = makeBarButton("\u2261");
+        menuBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
+        menuBtn.setOnClickListener(v -> showBrowserMenu());
+        bar.addView(menuBtn, barBtnLp(dp(38), dp(6)));
 
         Button closeBtn = makeBarButton("\u00D7");
         closeBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18);
@@ -378,6 +432,11 @@ public class BrowserActivity extends Activity {
         s.setBuiltInZoomControls(true);
         s.setDisplayZoomControls(false);
         s.setMediaPlaybackRequiresUserGesture(false);
+        s.setCacheMode(WebSettings.LOAD_DEFAULT);
+        s.setRenderPriority(WebSettings.RenderPriority.HIGH);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            s.setOffscreenPreRaster(false);
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP) {
             s.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
             CookieManager.getInstance().setAcceptThirdPartyCookies(wv, true);
@@ -420,8 +479,16 @@ public class BrowserActivity extends Activity {
                 if (url == null || url.isEmpty()) return false;
                 if (maybeInterceptOAuth(url)) return true;
                 String lower = url.toLowerCase(Locale.US);
-                if (lower.startsWith("http://") || lower.startsWith("https://")
-                        || lower.startsWith("about:") || lower.startsWith("data:") || lower.startsWith("blob:")) {
+                if (lower.startsWith("http://") || lower.startsWith("https://")) {
+                    if (looksLikeDirectDownload(lower)) {
+                        String ua = webView != null ? webView.getSettings().getUserAgentString() : "";
+                        String ref = webView != null ? webView.getUrl() : "";
+                        probeAndDownloadIfBinary(url, ua, ref);
+                        return true;
+                    }
+                    return false;
+                }
+                if (lower.startsWith("about:") || lower.startsWith("data:") || lower.startsWith("blob:")) {
                     return false;
                 }
                 try {
@@ -454,8 +521,11 @@ public class BrowserActivity extends Activity {
         wv.setWebChromeClient(new WebChromeClient() {
             @Override
             public void onProgressChanged(WebView view, int newProgress) {
-                progressBar.setProgress(newProgress);
-                progressBar.setVisibility(newProgress < 100 ? View.VISIBLE : View.GONE);
+                if (newProgress == 100 || Math.abs(newProgress - lastProgressShown) >= 10) {
+                    lastProgressShown = newProgress;
+                    progressBar.setProgress(newProgress);
+                    progressBar.setVisibility(newProgress < 100 ? View.VISIBLE : View.GONE);
+                }
             }
 
             @Override
@@ -592,69 +662,342 @@ public class BrowserActivity extends Activity {
         return null;
     }
 
+    private void showBrowserMenu() {
+        String dlPath = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).getAbsolutePath();
+        String[] items = new String[]{
+                "Downloads (" + downloadHistory.size() + ")",
+                "Settings (AdBlock, Cursor, Cache)",
+                "Home (DuckDuckGo)",
+                "Close Browser"
+        };
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("OmniVault Browser")
+                .setItems(items, (d, which) -> {
+                    if (which == 0) showDownloadsDialog();
+                    else if (which == 1) showSettingsDialog(dlPath);
+                    else if (which == 2) {
+                        webView.loadUrl("https://duckduckgo.com");
+                        webView.requestFocus();
+                    } else finish();
+                })
+                .show();
+    }
+
+    private void showDownloadsDialog() {
+        String dlPath = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).getAbsolutePath();
+        if (downloadHistory.isEmpty()) {
+            new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Browser Downloads")
+                    .setMessage("No downloads yet.\n\nDownload folder:\n" + dlPath)
+                    .setPositiveButton("OK", null)
+                    .show();
+            return;
+        }
+        String[] labels = new String[downloadHistory.size()];
+        for (int i = 0; i < downloadHistory.size(); i++) {
+            DownloadEntry e = downloadHistory.get(i);
+            String mb = String.format(Locale.US, "%.1f MB", e.downloadedBytes / 1048576f);
+            String state;
+            if ("downloading".equals(e.status)) {
+                String pct = e.totalBytes > 0 ? Math.min(100, Math.round((e.downloadedBytes * 100f) / e.totalBytes)) + "% " : "";
+                state = "\u2B07 Downloading " + pct + "(" + mb + ")";
+            } else if ("done".equals(e.status)) {
+                state = "\u2713 Done (" + mb + ") \u2014 Tap OK to open";
+            } else {
+                state = "\u2717 Failed";
+            }
+            labels[i] = e.name + "\n" + state + "\n" + e.path;
+        }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Browser Downloads")
+                .setItems(labels, (d, which) -> {
+                    DownloadEntry picked = downloadHistory.get(which);
+                    if ("done".equals(picked.status)) {
+                        openDownloadedFile(picked.path);
+                    } else if ("downloading".equals(picked.status)) {
+                        Toast.makeText(this, "Still downloading " + picked.name + "\u2026", Toast.LENGTH_SHORT).show();
+                    } else {
+                        Toast.makeText(this, "Download failed: " + picked.name, Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setPositiveButton("Close", null)
+                .show();
+    }
+
+    private void openDownloadedFile(String path) {
+        try {
+            File f = new File(path);
+            if (!f.exists()) {
+                Toast.makeText(this, "File not found: " + path, Toast.LENGTH_SHORT).show();
+                return;
+            }
+            Uri uri = OmniFileProvider.uriForFile(f);
+            String lower = f.getName().toLowerCase(Locale.US);
+            String mime = "*/*";
+            if (lower.endsWith(".apk")) mime = "application/vnd.android.package-archive";
+            else if (lower.endsWith(".pdf")) mime = "application/pdf";
+            else if (lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm")) mime = "video/*";
+            else if (lower.endsWith(".mp3") || lower.endsWith(".flac") || lower.endsWith(".wav") || lower.endsWith(".m4a")) mime = "audio/*";
+            else if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png") || lower.endsWith(".webp")) mime = "image/*";
+            else if (lower.endsWith(".zip")) mime = "application/zip";
+            Intent i = new Intent(Intent.ACTION_VIEW);
+            i.setDataAndType(uri, mime);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            startActivity(i);
+        } catch (Exception e) {
+            Toast.makeText(this, "Cannot open file (allow Install Unknown Apps for APKs): " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+    }
+
+    private void showSettingsDialog(String dlPath) {
+        String[] items = new String[]{
+                "Ad-Blocker: " + (adBlockEnabled ? "ON (" + blockedCount.get() + " blocked)" : "OFF"),
+                "Virtual Cursor: " + (cursorMode ? (scrollMode ? "Scroll Mode (\u21C5)" : "Pointer Mode") : "OFF"),
+                "TV Safe Margin (Overscan): " + overscanPct + "%",
+                "Clear Browser Cache",
+                "Download Path: " + dlPath
+        };
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                .setTitle("Browser Settings")
+                .setItems(items, (d, which) -> {
+                    if (which == 0) {
+                        adBlockEnabled = !adBlockEnabled;
+                        adBlockBtn.setText(adBlockLabel());
+                    } else if (which == 1) {
+                        toggleCursorMode();
+                    } else if (which == 2) {
+                        cycleOverscan();
+                    } else if (which == 3) {
+                        webView.clearCache(true);
+                        Toast.makeText(this, "Browser cache cleared", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setPositiveButton("Done", null)
+                .show();
+    }
+
+    private void applyOverscanPadding() {
+        if (mainColumn == null) return;
+        int w = getResources().getDisplayMetrics().widthPixels;
+        int h = getResources().getDisplayMetrics().heightPixels;
+        int px = Math.round(w * (overscanPct / 100f));
+        int py = Math.round(h * (overscanPct / 100f));
+        mainColumn.setPadding(px, py, px, py);
+    }
+
+    private void cycleOverscan() {
+        int[] steps = new int[]{0, 2, 4, 6};
+        int next = 4;
+        for (int i = 0; i < steps.length; i++) {
+            if (steps[i] == overscanPct) {
+                next = steps[(i + 1) % steps.length];
+                break;
+            }
+        }
+        overscanPct = next;
+        if (prefs != null) prefs.edit().putInt("overscan_pct", overscanPct).apply();
+        applyOverscanPadding();
+        Toast.makeText(this, "TV Safe Margin: " + overscanPct + "%", Toast.LENGTH_SHORT).show();
+    }
+
+    private boolean looksLikeDirectDownload(String lowerUrl) {
+        String pathOnly = lowerUrl;
+        int q = pathOnly.indexOf('?');
+        if (q >= 0) pathOnly = pathOnly.substring(0, q);
+        int h = pathOnly.indexOf('#');
+        if (h >= 0) pathOnly = pathOnly.substring(0, h);
+        return pathOnly.endsWith(".apk")
+                || pathOnly.endsWith(".apks")
+                || pathOnly.endsWith(".xapk")
+                || pathOnly.endsWith(".zip")
+                || pathOnly.endsWith(".rar")
+                || pathOnly.endsWith(".7z")
+                || pathOnly.endsWith(".tar.gz")
+                || pathOnly.endsWith(".pdf")
+                || pathOnly.endsWith(".mp4")
+                || pathOnly.endsWith(".mkv")
+                || pathOnly.endsWith(".webm")
+                || pathOnly.endsWith(".mp3")
+                || pathOnly.endsWith(".flac")
+                || pathOnly.endsWith(".wav")
+                || pathOnly.endsWith(".m4a")
+                || pathOnly.endsWith(".m4b")
+                || pathOnly.endsWith(".epub")
+                || pathOnly.endsWith(".iso")
+                || pathOnly.endsWith(".bin")
+                || lowerUrl.contains("/wp-content/themes/apkmirror/download.php")
+                || lowerUrl.contains("download=1");
+    }
+
+    private void probeAndDownloadIfBinary(String url, String userAgent, String referer) {
+        showDownloadBanner("\u23F3 Checking download link\u2026");
+        new Thread(() -> {
+            HttpURLConnection conn = null;
+            try {
+                String current = url;
+                String cookies = CookieManager.getInstance().getCookie(current);
+                for (int hop = 0; hop < 8; hop++) {
+                    conn = (HttpURLConnection) new URL(current).openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    if (!TextUtils.isEmpty(userAgent)) conn.setRequestProperty("User-Agent", userAgent);
+                    if (!TextUtils.isEmpty(referer)) conn.setRequestProperty("Referer", referer);
+                    if (!TextUtils.isEmpty(cookies)) conn.setRequestProperty("Cookie", cookies);
+                    conn.connect();
+                    int code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (TextUtils.isEmpty(loc)) break;
+                        current = new URL(new URL(current), loc).toString();
+                        cookies = CookieManager.getInstance().getCookie(current);
+                        continue;
+                    }
+                    String ct = conn.getContentType() != null ? conn.getContentType().toLowerCase(Locale.US) : "";
+                    String disp = conn.getHeaderField("Content-Disposition");
+                    boolean isHtml = ct.startsWith("text/html") && (disp == null || !disp.toLowerCase(Locale.US).contains("attachment"));
+                    if (code >= 200 && code < 300 && !isHtml) {
+                        long len = conn.getContentLengthLong();
+                        String guessed = URLUtil.guessFileName(current, disp, ct);
+                        String filename = WebConnectServer.sanitizeFilename(guessed);
+                        if (filename.isEmpty()) filename = "download-" + System.currentTimeMillis();
+                        streamDownloadFromConnection(conn, current, filename, len);
+                        return;
+                    }
+                    // Not a binary download — let WebView load the HTML page cleanly
+                    final String fallbackUrl = current;
+                    runOnUiThread(() -> {
+                        if (dlBanner != null) dlBanner.setVisibility(View.GONE);
+                        if (webView != null) webView.loadUrl(fallbackUrl);
+                    });
+                    return;
+                }
+            } catch (Exception ex) {
+                Log.w(TAG, "probeAndDownload failed: " + ex.getMessage());
+                final String orig = url;
+                runOnUiThread(() -> {
+                    if (dlBanner != null) dlBanner.setVisibility(View.GONE);
+                    if (webView != null) webView.loadUrl(orig);
+                });
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, "ov-browser-probe").start();
+    }
+
+    private void streamDownloadFromConnection(HttpURLConnection conn, String url, String finalName, long contentLength) {
+        final File pubDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+        final File dir = (pubDir != null && (pubDir.exists() || pubDir.mkdirs()) && pubDir.canWrite())
+                ? pubDir
+                : (getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) != null
+                ? getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                : new File(getFilesDir(), "downloads"));
+        try {
+            if (!dir.exists()) {
+                //noinspection ResultOfMethodCallIgnored
+                dir.mkdirs();
+            }
+            File dest = WebConnectServer.allocateUniqueFile(dir, finalName);
+            String fullPath = dest.getAbsolutePath();
+            final DownloadEntry entry = new DownloadEntry();
+            entry.name = dest.getName();
+            entry.path = fullPath;
+            entry.totalBytes = contentLength;
+            entry.downloadedBytes = 0L;
+            entry.status = "downloading";
+            runOnUiThread(() -> downloadHistory.add(0, entry));
+            showDownloadBanner("\u2B07 Downloading " + dest.getName() + " \u00B7 " + fullPath);
+            runOnUiThread(() -> Toast.makeText(this, "Downloading " + dest.getName() + "\n" + fullPath, Toast.LENGTH_LONG).show());
+
+            long total = 0L;
+            long lastUi = 0L;
+            try (InputStream is = conn.getInputStream();
+                 FileOutputStream fos = new FileOutputStream(dest)) {
+                byte[] buf = new byte[16 * 1024];
+                int r;
+                while ((r = is.read(buf)) >= 0) {
+                    fos.write(buf, 0, r);
+                    total += r;
+                    long now = SystemClock.elapsedRealtime();
+                    if (now - lastUi >= 250L) {
+                        lastUi = now;
+                        entry.downloadedBytes = total;
+                        String pct = contentLength > 0
+                                ? Math.min(100, Math.round((total * 100f) / contentLength)) + "% "
+                                : "";
+                        String mb = String.format(Locale.US, "%.1f MB", total / 1048576f);
+                        showDownloadBanner("\u2B07 " + pct + dest.getName() + " (" + mb + ") \u00B7 " + fullPath);
+                    }
+                }
+                fos.flush();
+            }
+            entry.downloadedBytes = total;
+            entry.status = "done";
+            MainActivity.notifyNativeDownload(dest.getName(), total, url);
+            String mbDone = String.format(Locale.US, "%.1f MB", total / 1048576f);
+            showDownloadBanner("\u2713 Saved " + dest.getName() + " (" + mbDone + ") \u2014 Tap Downloads to open");
+            runOnUiThread(() -> Toast.makeText(this, "Saved " + dest.getName() + " \u2014 open from Downloads", Toast.LENGTH_LONG).show());
+        } catch (Exception ex) {
+            Log.e(TAG, "Direct download failed", ex);
+            if (!downloadHistory.isEmpty() && "downloading".equals(downloadHistory.get(0).status)) {
+                downloadHistory.get(0).status = "failed";
+            }
+            showDownloadBanner("\u2717 Download failed: " + finalName);
+            runOnUiThread(() -> Toast.makeText(this, "Download failed: " + ex.getMessage(), Toast.LENGTH_LONG).show());
+        }
+    }
+
+    private void showDownloadBanner(String text) {
+        runOnUiThread(() -> {
+            if (dlBanner != null && dlBannerText != null) {
+                dlBannerText.setText(text);
+                dlBanner.setVisibility(View.VISIBLE);
+            }
+        });
+    }
+
     private void startFileDownload(String url, String userAgent, String contentDisposition, String mimetype, long contentLength) {
         String guessed = URLUtil.guessFileName(url, contentDisposition, mimetype);
         String filename = WebConnectServer.sanitizeFilename(guessed);
         if (filename.isEmpty()) {
             filename = "download-" + System.currentTimeMillis();
         }
-        Toast.makeText(this, "Downloading " + filename + "…", Toast.LENGTH_SHORT).show();
-
         final String finalName = filename;
-        try {
-            DownloadManager dm = (DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE);
-            if (dm != null) {
-                DownloadManager.Request req = new DownloadManager.Request(Uri.parse(url));
-                req.setTitle(finalName);
-                req.setDescription("OmniVault Browser download");
-                req.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                if (!TextUtils.isEmpty(mimetype)) req.setMimeType(mimetype);
-                if (!TextUtils.isEmpty(userAgent)) req.addRequestHeader("User-Agent", userAgent);
-                String cookies = CookieManager.getInstance().getCookie(url);
-                if (!TextUtils.isEmpty(cookies)) req.addRequestHeader("Cookie", cookies);
-                req.setDestinationInExternalFilesDir(this, Environment.DIRECTORY_DOWNLOADS, finalName);
-                dm.enqueue(req);
-                MainActivity.notifyNativeDownload(finalName, Math.max(0L, contentLength), url);
-                return;
-            }
-        } catch (Exception e) {
-            Log.w(TAG, "DownloadManager unavailable, using direct stream: " + e.getMessage());
-        }
+        final String referer = webView != null ? webView.getUrl() : "";
 
-        // Fallback direct stream download (useful on stripped Fire OS builds)
+        // Use reliable direct multi-redirect HTTP streaming (bypasses Fire OS WebView/DownloadManager drops)
         new Thread(() -> {
             HttpURLConnection conn = null;
             try {
-                conn = (HttpURLConnection) new URL(url).openConnection();
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(30000);
-                if (!TextUtils.isEmpty(userAgent)) conn.setRequestProperty("User-Agent", userAgent);
-                String cookies = CookieManager.getInstance().getCookie(url);
-                if (!TextUtils.isEmpty(cookies)) conn.setRequestProperty("Cookie", cookies);
-                conn.connect();
-
-                File ext = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                File dir = ext != null ? ext : new File(getFilesDir(), "downloads");
-                if (!dir.exists()) {
-                    //noinspection ResultOfMethodCallIgnored
-                    dir.mkdirs();
-                }
-                File dest = WebConnectServer.allocateUniqueFile(dir, finalName);
-                long total = 0L;
-                try (InputStream is = conn.getInputStream();
-                     FileOutputStream fos = new FileOutputStream(dest)) {
-                    byte[] buf = new byte[16 * 1024];
-                    int r;
-                    while ((r = is.read(buf)) >= 0) {
-                        fos.write(buf, 0, r);
-                        total += r;
+                String current = url;
+                String cookies = CookieManager.getInstance().getCookie(current);
+                for (int hop = 0; hop < 8; hop++) {
+                    conn = (HttpURLConnection) new URL(current).openConnection();
+                    conn.setInstanceFollowRedirects(false);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    if (!TextUtils.isEmpty(userAgent)) conn.setRequestProperty("User-Agent", userAgent);
+                    if (!TextUtils.isEmpty(referer)) conn.setRequestProperty("Referer", referer);
+                    if (!TextUtils.isEmpty(cookies)) conn.setRequestProperty("Cookie", cookies);
+                    conn.connect();
+                    int code = conn.getResponseCode();
+                    if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                        String loc = conn.getHeaderField("Location");
+                        conn.disconnect();
+                        if (TextUtils.isEmpty(loc)) break;
+                        current = new URL(new URL(current), loc).toString();
+                        cookies = CookieManager.getInstance().getCookie(current);
+                        continue;
                     }
-                    fos.flush();
+                    long len = contentLength > 0 ? contentLength : conn.getContentLengthLong();
+                    streamDownloadFromConnection(conn, current, finalName, len);
+                    return;
                 }
-                MainActivity.notifyNativeDownload(dest.getName(), total, url);
-                runOnUiThread(() -> Toast.makeText(this, "Saved " + dest.getName(), Toast.LENGTH_SHORT).show());
+                showDownloadBanner("\u2717 Download failed: too many redirects");
             } catch (Exception ex) {
-                Log.e(TAG, "Fallback download failed", ex);
+                Log.e(TAG, "Direct download failed", ex);
+                showDownloadBanner("\u2717 Download failed: " + finalName);
                 runOnUiThread(() -> Toast.makeText(this, "Download failed: " + ex.getMessage(), Toast.LENGTH_LONG).show());
             } finally {
                 if (conn != null) conn.disconnect();
@@ -664,12 +1007,32 @@ public class BrowserActivity extends Activity {
 
     private void toggleCursorMode() {
         cursorMode = !cursorMode;
-        cursorBtn.setText(cursorMode ? "Cursor: ON" : "Cursor: OFF");
+        if (!cursorMode) scrollMode = false;
+        updateCursorButtonLabel();
+        cursorView.setMode(scrollMode);
         cursorView.setCursor(cursorX, cursorY, cursorMode);
         cursorView.setVisibility(cursorMode ? View.VISIBLE : View.GONE);
         if (cursorMode) {
             webView.requestFocus();
         }
+    }
+
+    private void updateCursorButtonLabel() {
+        if (!cursorMode) cursorBtn.setText("Cursor: OFF");
+        else if (scrollMode) cursorBtn.setText("Scroll: ON");
+        else cursorBtn.setText("Cursor: ON");
+    }
+
+    private void toggleScrollMode() {
+        scrollMode = !scrollMode;
+        updateCursorButtonLabel();
+        cursorView.setMode(scrollMode);
+        cursorView.triggerTapPulse();
+        Toast.makeText(
+                this,
+                scrollMode ? "Scroll mode \u2014 \u25B2/\u25BC to scroll \u00B7 double-OK for cursor" : "Cursor mode",
+                Toast.LENGTH_SHORT
+        ).show();
     }
 
     @Override
@@ -693,7 +1056,7 @@ public class BrowserActivity extends Activity {
         }
 
         if (keyCode == KeyEvent.KEYCODE_MENU && action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-            toggleCursorMode();
+            showBrowserMenu();
             return true;
         }
 
@@ -705,7 +1068,27 @@ public class BrowserActivity extends Activity {
                     || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
                 if (action == KeyEvent.ACTION_DOWN) {
                     cursorRepeat = event.getRepeatCount();
-                    float step = dpF(Math.min(38f, 10f + cursorRepeat * 2.2f));
+                    if (scrollMode) {
+                        int scrollStep = dp(Math.min(180, 64 + cursorRepeat * 12));
+                        if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
+                            webView.scrollBy(0, scrollStep);
+                        } else if (keyCode == KeyEvent.KEYCODE_DPAD_UP) {
+                            if (webView.getScrollY() <= 0) {
+                                scrollMode = false;
+                                updateCursorButtonLabel();
+                                cursorView.setMode(false);
+                                urlInput.requestFocus();
+                                return true;
+                            }
+                            webView.scrollBy(0, -scrollStep);
+                        } else if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) {
+                            webView.scrollBy(-scrollStep, 0);
+                        } else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
+                            webView.scrollBy(scrollStep, 0);
+                        }
+                        return true;
+                    }
+                    float step = dpF(Math.min(46f, 14f + cursorRepeat * 3.0f));
                     int w = webContainer.getWidth();
                     int h = webContainer.getHeight();
                     if (w > 0 && h > 0) {
@@ -740,7 +1123,16 @@ public class BrowserActivity extends Activity {
                     || keyCode == KeyEvent.KEYCODE_ENTER
                     || keyCode == KeyEvent.KEYCODE_BUTTON_A) {
                 if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                    synthesizeTap(cursorX, cursorY);
+                    long now = SystemClock.uptimeMillis();
+                    if (now - lastOkDownMs <= 420L) {
+                        lastOkDownMs = 0L;
+                        toggleScrollMode();
+                    } else {
+                        lastOkDownMs = now;
+                        if (!scrollMode) {
+                            synthesizeTap(cursorX, cursorY);
+                        }
+                    }
                 }
                 return true;
             }
@@ -869,15 +1261,17 @@ public class BrowserActivity extends Activity {
         super.onDestroy();
     }
 
-    /** Crisp TV-friendly amber-ringed pointer overlay. */
+    /** Crisp TV-friendly pointer overlay; switches to an up/down scroll badge on double-OK. */
     private static class CursorView extends View {
         private final Paint fillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint strokePaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Paint ringPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+        private final Paint scrollBgPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private final Path pointer = new Path();
         private float x = 0f;
         private float y = 0f;
         private boolean visible = true;
+        private boolean isScrollMode = false;
         private long pulseStartMs = 0L;
 
         CursorView(Context context) {
@@ -892,12 +1286,20 @@ public class BrowserActivity extends Activity {
             ringPaint.setColor(AMBER);
             ringPaint.setStyle(Paint.Style.STROKE);
             ringPaint.setStrokeWidth(4f);
+
+            scrollBgPaint.setColor(Color.parseColor("#E612141B"));
+            scrollBgPaint.setStyle(Paint.Style.FILL);
         }
 
         void setCursor(float x, float y, boolean visible) {
             this.x = x;
             this.y = y;
             this.visible = visible;
+            invalidate();
+        }
+
+        void setMode(boolean scrollMode) {
+            this.isScrollMode = scrollMode;
             invalidate();
         }
 
@@ -918,6 +1320,30 @@ public class BrowserActivity extends Activity {
             }
 
             float scale = getResources().getDisplayMetrics().density;
+            if (isScrollMode) {
+                float r = 16f * scale;
+                canvas.drawCircle(x, y, r, scrollBgPaint);
+                ringPaint.setAlpha(255);
+                canvas.drawCircle(x, y, r, ringPaint);
+                // Up chevron
+                pointer.reset();
+                pointer.moveTo(x, y - 9.5f * scale);
+                pointer.lineTo(x - 5.5f * scale, y - 3.5f * scale);
+                pointer.lineTo(x + 5.5f * scale, y - 3.5f * scale);
+                pointer.close();
+                canvas.drawPath(pointer, fillPaint);
+                // Center dot
+                canvas.drawCircle(x, y, 1.8f * scale, fillPaint);
+                // Down chevron
+                pointer.reset();
+                pointer.moveTo(x, y + 9.5f * scale);
+                pointer.lineTo(x - 5.5f * scale, y + 3.5f * scale);
+                pointer.lineTo(x + 5.5f * scale, y + 3.5f * scale);
+                pointer.close();
+                canvas.drawPath(pointer, fillPaint);
+                return;
+            }
+
             pointer.reset();
             pointer.moveTo(x, y);
             pointer.lineTo(x, y + 18f * scale);
