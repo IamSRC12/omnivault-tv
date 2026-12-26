@@ -1,0 +1,251 @@
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { Header, HoldRingHud, RemoteHud, Toasts, VolumeHud } from "@/components/Chrome";
+import { AnalyzerScreen } from "@/components/Analyzer";
+import { PinPad } from "@/components/ui";
+import {
+  cancelPendingHold,
+  focusActiveTab,
+  focusTabContent,
+  handleEnterCapture,
+  handleKey,
+  handleKeyboardClickGuard,
+  handleKeyPressCapture,
+  handleKeyUp,
+  handlePointerDown,
+  overlayOpen,
+  useRemote,
+} from "@/lib/dpad";
+import { go, TABS, ui } from "@/lib/store";
+import { cssVars, theme } from "@/lib/theme";
+import { get, ingestFiles } from "@/lib/vfs";
+import { kindOf } from "@/lib/util";
+import { Viewer } from "@/files/viewers";
+import { JobsPanel } from "@/files/jobs";
+import { VideoPlayer } from "@/media/VideoPlayer";
+import { openItem } from "@/media/engine";
+import Home from "@/tabs/Home";
+import Files from "@/tabs/Files";
+import Media, { MusicBar } from "@/tabs/Media";
+import Transfer from "@/tabs/Transfer";
+import Downloader from "@/tabs/Downloader";
+import Apps, { installApk, InstallerHost } from "@/tabs/Apps";
+import Settings from "@/tabs/Settings";
+
+function AppLock({ onUnlock }: { onUnlock: () => void }) {
+  const [fails, setFails] = useState(0);
+  const [until, setUntil] = useState(0);
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const t = setInterval(() => tick((x) => x + 1), 500);
+    return () => clearInterval(t);
+  }, []);
+  const wait = Math.ceil((until - Date.now()) / 1000);
+  return (
+    <div data-scope className="pointer-events-auto absolute inset-0 z-[70] flex flex-col items-center justify-center gap-4 bg-canvas">
+      <div className="text-[1.7rem] font-bold">OmniVault is locked</div>
+      <PinPad
+        error={wait > 0 ? `Too many attempts — wait ${wait}s` : fails ? "Wrong PIN" : ""}
+        onSubmit={(p) => {
+          if (Date.now() < until) return;
+          if (p === theme.get().appPin) return onUnlock();
+          const f = fails + 1;
+          setFails(f);
+          if (f >= 3) setUntil(Date.now() + 5000 * 2 ** (f - 3));
+        }}
+      />
+    </div>
+  );
+}
+
+function RootBack() {
+  const { tab } = ui.use();
+  useRemote("back", () => {
+    const a = document.activeElement as HTMLElement | null;
+    const onNav = !!a?.dataset.nav;
+    // Step 4: If focused inside tab content (not on top nav bar), lift focus cleanly up to active tab pill
+    if (!onNav && !overlayOpen()) {
+      focusActiveTab();
+      return;
+    }
+    // Step 5: If already focused on a top nav tab other than Home, return to Home
+    if (tab !== "Home") {
+      go("Home", {}, { navSwitch: true });
+      setTimeout(() => document.querySelector<HTMLElement>('[data-nav="Home"]')?.focus({ preventScroll: true }), 20);
+    } else {
+      document.querySelector<HTMLElement>('[data-nav="Home"]')?.focus({ preventScroll: true });
+    }
+  });
+  return null;
+}
+
+export default function App() {
+  const t = theme.use();
+  const { tab, navSwitch, nonce } = ui.use();
+  const [locked, setLocked] = useState(!!theme.get().appPin);
+  const [dragging, setDragging] = useState(false);
+  const hidden = useRef(0);
+
+  // Sync root --ui-scale so html { font-size: calc(min(100vw, 177.7778vh) / 96 * var(--ui-scale)); } updates crisply
+  useLayoutEffect(() => {
+    document.documentElement.style.setProperty("--ui-scale", String(t.uiScale / 100));
+  }, [t.uiScale]);
+
+  useEffect(() => {
+    window.addEventListener("keydown", handleEnterCapture, true);
+    window.addEventListener("keypress", handleKeyPressCapture, true);
+    window.addEventListener("click", handleKeyboardClickGuard, true);
+    window.addEventListener("keydown", handleKey);
+    window.addEventListener("keyup", handleKeyUp, true);
+    window.addEventListener("pointerdown", handlePointerDown);
+    window.addEventListener("blur", cancelPendingHold);
+    const vis = () => {
+      if (document.hidden) {
+        hidden.current = Date.now();
+        cancelPendingHold();
+      } else if (hidden.current && theme.get().appPin && Date.now() - hidden.current >= theme.get().pinGrace * 1000) {
+        setLocked(true);
+      }
+    };
+    document.addEventListener("visibilitychange", vis);
+    return () => {
+      window.removeEventListener("keydown", handleEnterCapture, true);
+      window.removeEventListener("keypress", handleKeyPressCapture, true);
+      window.removeEventListener("click", handleKeyboardClickGuard, true);
+      window.removeEventListener("keydown", handleKey);
+      window.removeEventListener("keyup", handleKeyUp, true);
+      window.removeEventListener("pointerdown", handlePointerDown);
+      window.removeEventListener("blur", cancelPendingHold);
+      document.removeEventListener("visibilitychange", vis);
+    };
+  }, []);
+
+  /* Keep focus clean after tab changes */
+  useLayoutEffect(() => {
+    if (navSwitch) return; // user is actively moving along top nav bar
+    const id = setTimeout(() => {
+      const a = document.activeElement as HTMLElement | null;
+      const inActivePanel = !!a?.closest(`[data-tab-panel="${tab}"]`);
+      const onNav = !!a?.dataset.nav;
+      if (!overlayOpen() && (!a || a === document.body || !a.isConnected || (!inActivePanel && !onNav))) {
+        focusTabContent(tab);
+      }
+    }, 45);
+    return () => clearTimeout(id);
+  }, [tab, nonce, navSwitch]);
+
+  const drop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragging(false);
+    if (!e.dataTransfer.files.length) return;
+    const ids = ingestFiles(e.dataTransfer.files);
+    const first = get(ids[0])!;
+    if (kindOf(first.name) === "apk") installApk(first.name, first.size, first.id);
+    else if (kindOf(first.name) === "archive") go("Files", { dir: "downloads" });
+    else openItem(first.id, ids);
+  };
+
+  const wall = t.wallpaper
+    ? t.wallpaper.startsWith("linear") || t.wallpaper.startsWith("radial")
+      ? t.wallpaper
+      : `url("${t.wallpaper}") center / cover`
+    : "";
+
+  const padX = `${(t.overscan * 0.96).toFixed(3)}rem`;
+  const padY = `${Math.min(t.overscan * 0.54, 4.32).toFixed(3)}rem`;
+
+  const renderTab = (name: (typeof TABS)[number]) => {
+    switch (name) {
+      case "Home":
+        return <Home />;
+      case "Files":
+        return <Files />;
+      case "Media":
+        return <Media />;
+      case "Transfer":
+        return <Transfer />;
+      case "Downloader":
+        return <Downloader />;
+      case "Apps":
+        return <Apps />;
+      case "Settings":
+        return <Settings onLock={() => setLocked(true)} />;
+    }
+  };
+
+  return (
+    <div
+      className="ov-root fixed inset-0 flex items-center justify-center overflow-hidden"
+      style={cssVars(t) as React.CSSProperties}
+      data-surface={t.surfaceMode}
+      onDragOver={(e) => {
+        e.preventDefault();
+        if (e.dataTransfer.types.includes("Files")) setDragging(true);
+      }}
+      onDragLeave={(e) => !e.relatedTarget && setDragging(false)}
+      onDrop={drop}
+    >
+      {wall && (
+        <>
+          <div className="pointer-events-none absolute inset-0" style={{ background: wall }} />
+          <div className="pointer-events-none absolute inset-0 bg-canvas" style={{ opacity: t.dim / 100 }} />
+        </>
+      )}
+      <div
+        className="pointer-events-none absolute inset-0"
+        style={{ background: "radial-gradient(ellipse 65% 38% at 50% 0%, var(--ambient), transparent 72%)" }}
+      />
+
+      {/* Crisp native rem 16:9 stage (zero transform: scale() blur) */}
+      <div
+        id="ov-stage"
+        dir={t.rtl ? "rtl" : "ltr"}
+        className="relative h-[54rem] w-[96rem] max-h-full max-w-full shrink-0 overflow-clip"
+      >
+        <div
+          className="flex h-full flex-col"
+          style={{ padding: `${padY} ${padX}` }}
+          inert={locked}
+        >
+          <Header />
+          <main className="relative min-h-0 flex-1">
+            {/* Keep all 7 tabs mounted; inactive tabs use display:none + inert so scroll, selections & trees persist */}
+            {TABS.map((name) => {
+              const active = tab === name;
+              return (
+                <div
+                  key={name}
+                  data-tab-panel={name}
+                  inert={!active || locked}
+                  className="h-full w-full flex-col"
+                  style={{ display: active ? "flex" : "none" }}
+                >
+                  {renderTab(name)}
+                </div>
+              );
+            })}
+          </main>
+        </div>
+
+        <RootBack />
+        <MusicBar />
+        <JobsPanel />
+        <div id="ov-layer" className="pointer-events-none absolute inset-0 z-30" />
+        <AnalyzerScreen />
+        <Viewer />
+        <VideoPlayer />
+        <InstallerHost />
+        <Toasts />
+        {locked && t.appPin && <AppLock onUnlock={() => setLocked(false)} />}
+        {dragging && (
+          <div className="pointer-events-none absolute inset-4 z-[65] flex items-center justify-center rounded-3xl border-2 border-dashed border-accent bg-canvas/85 text-[1.7rem] font-bold backdrop-blur-md">
+            Drop to add to Download — video, audio, images, PDF, text, ZIP, APK
+          </div>
+        )}
+      </div>
+
+      <VolumeHud />
+      <HoldRingHud />
+      <RemoteHud />
+    </div>
+  );
+}

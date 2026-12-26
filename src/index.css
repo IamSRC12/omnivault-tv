@@ -1,0 +1,141 @@
+@import "tailwindcss";
+@import "@fontsource-variable/plus-jakarta-sans";
+@import "@fontsource-variable/jetbrains-mono";
+
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-card: var(--card);
+  --color-elev: var(--elevated);
+  --color-solid: var(--solid);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-ink2: var(--ink2);
+  --color-muted: var(--muted);
+  --color-ring: var(--ring);
+  --color-focusink: var(--focus-ink);
+  --color-accent: var(--accent);
+  --color-accentink: var(--accent-ink);
+  --color-fill: var(--fill);
+  --font-mono: "JetBrains Mono Variable", ui-monospace, monospace;
+}
+
+@layer base {
+  html {
+    /* Native crisp 16:9 stage scaled via root rem — 1rem = 20px at 1920x1080, 14px at 1344x756 */
+    font-size: calc(min(100vw, 177.7778vh) / 96 * var(--ui-scale, 1));
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+  }
+  body, #root {
+    height: 100%;
+    margin: 0;
+    overflow: hidden;
+  }
+  body {
+    background: #090a0d;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+  .ov-root {
+    font-family: var(--font);
+    color: var(--ink);
+    background: var(--canvas);
+    font-size: 1rem;
+  }
+  .mono { font-family: var(--font-mono); font-variant-numeric: tabular-nums; }
+  .tnum { font-variant-numeric: tabular-nums; }
+  .lucide { stroke-width: var(--stroke); flex-shrink: 0; }
+  button { cursor: pointer; font: inherit; color: inherit; }
+  button:disabled { opacity: 0.35; cursor: default; }
+  *:focus { outline: none; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-thumb { background: var(--fill); border-radius: 9px; }
+  .noscroll::-webkit-scrollbar { display: none; }
+  .noscroll { scrollbar-width: none; }
+}
+
+@layer components {
+  .card {
+    background: var(--card);
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+  }
+
+  /* Liquid glass — only for floating pills and docks */
+  .glass {
+    background: var(--fill);
+    border: 1px solid color-mix(in srgb, var(--ink) 14%, transparent);
+    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    backdrop-filter: blur(20px) saturate(1.3);
+  }
+  [data-surface="mica"] .glass { backdrop-filter: blur(12px); }
+  [data-surface="oled"] .glass { backdrop-filter: none; background: var(--solid); box-shadow: none; }
+
+  /* TV focus system */
+  .f-card {
+    transition: transform 0.16s ease, box-shadow 0.16s ease;
+    position: relative;
+  }
+  .f-card:focus {
+    transform: scale(1.015);
+    box-shadow: 0 0 0 2.5px var(--ring), 0 18px 40px rgba(0, 0, 0, 0.5);
+    z-index: 2;
+  }
+  .f-row { transition: background-color 0.12s, color 0.12s; }
+  .f-row:hover { background: var(--fill); }
+  .f-row:focus { background: var(--ring) !important; color: var(--focus-ink) !important; }
+  .f-row:focus * { color: var(--focus-ink) !important; }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.45rem;
+    white-space: nowrap;
+    border-radius: 999px;
+    background: var(--fill);
+    padding: 0.5rem 1.05rem;
+    font-size: 0.96rem;
+    font-weight: 600;
+    transition: background-color 0.12s, color 0.12s, transform 0.12s;
+  }
+  .btn:hover:not(:disabled) { background: color-mix(in srgb, var(--ink) 16%, transparent); }
+  .btn:focus {
+    background: var(--ring) !important;
+    color: var(--focus-ink) !important;
+    transform: scale(1.03);
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.4);
+  }
+  .btn:focus * { color: var(--focus-ink) !important; }
+  .btn.on { box-shadow: inset 0 0 0 1.5px var(--ring); }
+  .btn.primary { background: var(--accent); color: var(--accent-ink, #0a0b0e); }
+  .btn.solid { background: var(--ring); color: var(--focus-ink); }
+  .btn.primary:focus, .btn.solid:focus { box-shadow: 0 0 0 3px var(--canvas), 0 0 0 5.5px var(--ring); }
+  .btn.sm { padding: 0.3rem 0.78rem; font-size: 0.86rem; }
+
+  .input {
+    background: rgba(0, 0, 0, 0.22);
+    border: 1.5px solid var(--line);
+    border-radius: 0.85rem;
+    padding: 0.5rem 0.85rem;
+    font-size: 0.96rem;
+    color: var(--ink);
+    min-width: 0;
+  }
+  .input:focus { border-color: var(--ring); }
+  input[type="range"] { accent-color: var(--accent); }
+  input[type="range"]:focus {
+    outline: 2px solid var(--ring);
+    outline-offset: 4px;
+    border-radius: 9px;
+  }
+}
+
+@keyframes rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
+}
+.rise { animation: rise 0.22s ease both; }
+.hex-hit { background: var(--accent); color: #0a0b0e; border-radius: 3px; }

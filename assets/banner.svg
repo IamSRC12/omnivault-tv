@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="OmniVault TV banner">
+  <defs>
+    <radialGradient id="amberGlow" cx="22%" cy="15%" r="65%">
+      <stop offset="0%" stop-color="#E5A952" stop-opacity="0.24" />
+      <stop offset="55%" stop-color="#A87C44" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#090A0D" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="coolGlow" cx="88%" cy="85%" r="55%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.07" />
+      <stop offset="100%" stop-color="#090A0D" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#090A0D" />
+      <stop offset="60%" stop-color="#101218" />
+      <stop offset="100%" stop-color="#090A0D" />
+    </linearGradient>
+    <linearGradient id="borderGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.16" />
+      <stop offset="50%" stop-color="#E5A952" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.06" />
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="320" rx="22" fill="url(#bg)" />
+  <rect width="1200" height="320" rx="22" fill="url(#amberGlow)" />
+  <rect width="1200" height="320" rx="22" fill="url(#coolGlow)" />
+  <rect x="0.75" y="0.75" width="1198.5" height="318.5" rx="21.25" fill="none" stroke="url(#borderGrad)" stroke-width="1.5" />
+
+  <!-- Subtle architectural grid -->
+  <g stroke="#FFFFFF" stroke-opacity="0.035" stroke-width="1">
+    <line x1="80" y1="0" x2="80" y2="320" />
+    <line x1="1120" y1="0" x2="1120" y2="320" />
+    <line x1="0" y1="242" x2="1200" y2="242" />
+  </g>
+
+  <!-- Right-side minimalist TV focus ring decoration -->
+  <g transform="translate(880, 62)" opacity="0.9">
+    <rect x="0" y="0" width="240" height="148" rx="18" fill="#131419" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5" />
+    <rect x="18" y="18" width="126" height="62" rx="10" fill="#1A1C23" stroke="#FFFFFF" stroke-width="2.5" />
+    <rect x="28" y="32" width="58" height="8" rx="4" fill="#FFFFFF" />
+    <rect x="28" y="48" width="84" height="6" rx="3" fill="#9CA3AF" fill-opacity="0.6" />
+    <rect x="156" y="18" width="66" height="62" rx="10" fill="#1A1C23" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="1" />
+    <circle cx="189" cy="49" r="14" fill="none" stroke="#E5A952" stroke-width="3.5" stroke-dasharray="56 32" stroke-linecap="round" />
+    <rect x="18" y="92" width="64" height="38" rx="8" fill="#1A1C23" stroke="#FFFFFF" stroke-opacity="0.08" />
+    <rect x="90" y="92" width="64" height="38" rx="8" fill="#1A1C23" stroke="#FFFFFF" stroke-opacity="0.08" />
+    <rect x="162" y="92" width="60" height="38" rx="8" fill="#E5A952" fill-opacity="0.18" stroke="#E5A952" stroke-opacity="0.45" />
+    <rect x="174" y="108" width="36" height="6" rx="3" fill="#E5A952" />
+  </g>
+
+  <!-- OmniVault exact geometric logo -->
+  <g transform="translate(80, 74) scale(2.1)">
+    <path d="M1 0H14L4 12L1 9Z" fill="#FFFFFF" />
+    <path d="M17 0H31L31 26Z" fill="#E5A952" />
+    <circle cx="7" cy="22" r="6" fill="#FFFFFF" />
+  </g>
+
+  <!-- Title & tagline -->
+  <text x="170" y="120" fill="#FFFFFF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="54" font-weight="800" letter-spacing="-1.6">OmniVault TV</text>
+  <text x="80" y="176" fill="#9CA3AF" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="500">Offline-first 10-foot file manager, media player, encrypted vault &amp; transfer suite</text>
+  <text x="80" y="208" fill="#E5A952" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="600" letter-spacing="0.4">FIRE TV  ·  ANDROID TV  ·  SINGLE-FILE BUNDLE  ·  ZERO EXTERNAL CDNs</text>
+
+  <!-- Top-nav pill bar echo -->
+  <g transform="translate(80, 260)" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="13" font-weight="600">
+    <rect x="0" y="0" width="76" height="32" rx="16" fill="#FFFFFF" />
+    <text x="38" y="21" text-anchor="middle" fill="#090A0D" font-weight="700">Home</text>
+
+    <rect x="86" y="0" width="68" height="32" rx="16" fill="#1A1C23" stroke="#FFFFFF" stroke-opacity="0.1" />
+    <text x="120" y="21" text-anchor="middle" fill="#9CA3AF">Files</text>
+
+    <rect x="164" y="0" width="74" height="32" rx="16" fill="#1A1C23" stroke="#FFFFFF" stroke-opacity="0.1" />
+    <text x="201" y="21" text-anchor="middle" fill="#9CA3AF">Media</text>
+
+    <rect x="248" y="0" width="88" height="32" rx="16" fill="#1A1C23" stroke="#FFFFFF" stroke-opacity="0.1" />
+    <text x="292" y="21" text-anchor="middle" fill="#9CA3AF">Transfer</text>
+
+    <rect x="346" y="0" width="112" height="32" rx="16" fill="#1A1C23" stroke="#FFFFFF" stroke-opacity="0.1" />
+    <text x="402" y="21" text-anchor="middle" fill="#9CA3AF">Downloader</text>
+
+    <rect x="468" y="0" width="68" height="32" rx="16" fill="#1A1C23" stroke="#FFFFFF" stroke-opacity="0.1" />
+    <text x="502" y="21" text-anchor="middle" fill="#9CA3AF">Apps</text>
+
+    <rect x="546" y="0" width="86" height="32" rx="16" fill="#1A1C23" stroke="#FFFFFF" stroke-opacity="0.1" />
+    <text x="589" y="21" text-anchor="middle" fill="#9CA3AF">Settings</text>
+
+    <text x="1040" y="21" text-anchor="end" fill="#6B7280" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13">v1.0.0  ·  MIT</text>
+  </g>
+</svg>
