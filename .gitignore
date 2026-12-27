@@ -36,3 +36,7 @@ desktop.ini
 .vscode/*
 !.vscode/extensions.json
 .idea/
+
+# Python helper caches
+__pycache__/
+*.py[cod]
