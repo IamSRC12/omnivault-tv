@@ -552,7 +552,7 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
               <div>1. Scan QR → tap <b>Copy Prompt for Sign In</b></div>
               <div>2. Open <b>ChatGPT</b> or <b>Gemini</b> and paste it</div>
               <div>3. Follow the simple step-by-step guide</div>
-              <div>4. Paste Nickname + Client ID{provider === "gdrive" ? " (+ optional Secret)" : ""} on your phone to send straight to this TV</div>
+              <div>4. Paste Nickname + Client ID{provider === "gdrive" ? (isGoogleDesktop ? " (+ Client Secret)" : " (+ optional Secret)") : ""} on your phone to send straight to this TV</div>
               <div className="mono pt-0.5 text-[0.74rem] text-muted">{guideUrl}</div>
             </div>
           </div>

@@ -48,21 +48,21 @@ Captured directly from a live **Amazon Fire TV Stick (`AFTSS`, 1920×1080)**:
 
 Most TV file managers bury basic actions behind mouse-only dialogs, ads, cloud trackers, or laggy blur effects that choke 2 GB Fire TV sticks. OmniVault TV takes the opposite route: **everything runs locally in a single HTML bundle**, every screen is designed for D-Pad navigation from 10 feet away, and heavy file operations use real in-browser cryptographic, database, archive, and PDF engines instead of fake stubs.
 
-- **Single-file offline build** — `vite-plugin-singlefile` bundles scripts, styles, fonts (`@fontsource-variable`), and workers into one `dist/index.html` wrapped directly inside the native Android TV APK.
-- **Tuned for Fire TV & Mi TV hardware** — Three surface tiers (*Cached Mica*, *Liquid Glass capped at 20px*, *Solid OLED*) plus automatic contrast guard and overscan/UI-scale sliders.
-- **Keyboard = TV remote** — Full laptop-as-TV-remote parity with short-press OK vs 450 ms long-press context menu (complete with live hold-ring HUD).
+- **Dual build modes** — Single-file offline web build (`npm run build` via `vite-plugin-singlefile`) and code-split APK bundle (`npm run build:apk` served from `https://appassets.omnivault.local` inside `MainActivity.java` with HTTP `Range` streaming for `/__local`).
+- **Tuned for Fire TV & Mi TV hardware** — Async 4-thread native `ioPool`, Android `MediaStore` scanner, CSS containment, `React.lazy()` tab/viewer splitting, and three surface tiers (*Cached Mica*, *Liquid Glass capped at 20px*, *Solid OLED*).
+- **Keyboard = TV remote** — Full laptop-as-TV-remote parity with short-press OK vs 450 ms long-press context menu (complete with live hold-ring HUD), plus native `AlertDialog` + `EditText` (`OmniVaultNative.promptText`) for editing OAuth fields on Fire TV remotes.
 
 ## Feature Overview
 
 | Tab | What it does |
 |---|---|
 | **Home** | Classic Bento resume hero, internal/USB storage cards, quick tiles, and alternate Commander / Transfer layouts. |
-| **Files** | Single- or dual-pane Commander with multi-select, tree expansion, internal/USB/LAN mounts, live **WebDAV / Nextcloud / ownCloud** & BYO-OAuth **Google Drive / OneDrive / Dropbox** drives (`Live` vs `Demo` badges), ZIP creation/extraction, checksums, and PIN-locked AES-256-GCM **Vault**. |
-| **Media** | Unified video & audio library with full-screen OSD video player, **VLC-for-Android-TV Audio & Subtitle track dialogs** (radio selection, `±50ms` delay, `.srt/.vtt/.ass/.sub` file picker, live size/color), Web Audio processing, persistent music bar, and seek/skip shortcuts. |
+| **Files** | Single- or dual-pane Commander with windowing (`>60` rows), multi-select, tree expansion, internal/USB/LAN mounts, live **WebDAV / Nextcloud / ownCloud** & multi-account **Google Drive / OneDrive / Dropbox** drives (direct CDN/proxy video streaming & native 64 KB disk downloads that open immediately), ZIP creation/extraction, checksums, and PIN-locked AES-256-GCM **Vault**. |
+| **Media** | Instant `MediaStore`-indexed video & audio library (async, cached), full-screen OSD video player, **VLC-for-Android-TV Audio & Subtitle track dialogs** (radio selection, `±50ms` delay, `.srt/.vtt/.ass/.sub` file picker, live size/color), 10-band EQ, Web Audio processing, persistent music bar, and seek/skip shortcuts. |
 | **Storage Manager** | Defaults to **Largest Items** (strictly descending files, folders, and installed apps on internal storage) with filter pills, proportional size bars, per-item Delete/Uninstall/Disable/Inspect modals, Disk Map, and Clean-up Buckets. |
-| **Transfer** | **Real LAN Web Connect HTTP server** inside the APK (`0.0.0.0:8080`, real IPv4 detection, PIN-protected mobile upload page, idle auto-stop), live cloud mounts, scannable QR codes (`qrcode`), and laptop preview dropzone. |
+| **Transfer** | **Real LAN Web Connect HTTP server** (`0.0.0.0:8088+`, **up to 2 GB streaming uploads**, real IPv4 detection, QR + PIN, Received Files panel with direct **`Install`** / **`Open`** buttons), **embedded passive FTP Server** (`FtpServer.java`, port `2121`, `/storage/emulated/0` root, path-traversal jail, anonymous or login auth, QR URL & live activity log), and **expandable multi-account Cloud Drives** (Google Drive Desktop App root loopback & Web App OAuth, OneDrive QR Device Code, Dropbox PKCE, plus Phone QR AI-guided setup that sends Nickname + Client ID + Secret straight to TV). |
 | **Downloader** | Shortcode launcher, real direct-URL `fetch()` check, multi-segment download queue, link sniffer, and **real in-app Android TV WebView browser** (`BrowserActivity`: D-Pad virtual cursor, host-based ad-blocker, automatic `DownloadListener` handoff). |
-| **Apps** | Installed app manager, APK inspector, sideload installer flow, native `ACTION_DELETE` uninstall trigger, and batch uninstall confirmation. |
+| **Apps** | Installed app manager (async `getInstalledPackages(0)`), APK inspector, sideload installer flow, native `ACTION_DELETE` uninstall trigger, and batch uninstall confirmation. |
 | **Settings** | 8 theme presets (Obsidian, AMOLED, Slate, Espresso, Nord, Dynamic, Light, Paper), 3 surface modes, offline gradients/custom wallpapers, contrast guard, RTL, units, PIN lock, and remote skin toggle (Fire TV / Mi TV, laptop web only — `RemoteHud` is 100% removed in the TV APK via `VITE_APK=1`). |
 
 Built-in viewers inside **Files**: **PDF reader** (`pdfjs-dist` with inline worker), **SQLite inspector** (`sql.js` WebAssembly), **Hex viewer** with offset jump & ASCII/hex search, and media previewer.
@@ -124,11 +124,11 @@ flowchart LR
 │   │   ├── theme.ts            # 8 presets, surface tiers, wallpapers, contrast guard
 │   │   └── util.ts             # Formatting & MD5 / SHA-1 / SHA-256 hashing
 │   └── tabs/                   # Home, Files, Media, Transfer, Downloader, Apps, Settings
-├── android/                    # Native Android TV / Fire TV wrapper (MainActivity, BrowserActivity, WebConnectServer)
+├── android/                    # Native Android TV / Fire TV wrapper (MainActivity, BrowserActivity, WebConnectServer, FtpServer)
 ├── .env.example                # Optional BYO OAuth Client IDs & VITE_APK flag (zero secrets)
 ├── assets/banner.svg           # Vector hero banner
 ├── start.bat                   # One-click Windows offline launcher
-└── .github/workflows/ci.yml    # Type-check & single-file build CI
+└── .github/workflows/ci.yml    # Type-check, single-file web build & code-split APK CI
 ```
 
 ## Laptop-as-TV-Remote
@@ -167,7 +167,7 @@ Zero mock parsers or remote APIs — all heavy lifting happens locally in TypeSc
 
 ### Option 1 — Download the Release (`OmniVault.apk`)
 
-Grab the latest pre-built APK from **[Releases → `v1`](https://github.com/IamSRC12/omnivault-tv/releases/tag/v1)**.
+Grab the latest pre-built APK from **[Releases → Latest](https://github.com/IamSRC12/omnivault-tv/releases/latest)**.
 
 #### Sideload onto Fire TV / Android TV via ADB
 
@@ -180,12 +180,12 @@ Launch **OmniVault** from your TV app drawer (declared with both `LEANBACK_LAUNC
 
 #### Optional Cloud OAuth Setup
 
-**WebDAV / Nextcloud / ownCloud** works out of the box with zero configuration. For **Google Drive / OneDrive / Dropbox**, supply your own OAuth Client ID either in-app via *Transfer → Cloud* or by copying `.env.example` to `.env` before building (`VITE_GOOGLE_CLIENT_ID`, `VITE_ONEDRIVE_CLIENT_ID`, `VITE_DROPBOX_CLIENT_ID`). No secrets are ever bundled or hardcoded.
+**WebDAV / Nextcloud / ownCloud** works out of the box with zero configuration. For **Google Drive / OneDrive / Dropbox**, add one or more accounts directly inside *Transfer → LAN & Cloud* (either scan the Phone QR AI-guided setup to send Account Name + Client ID + optional Secret straight to the TV, or tap **Edit** with your TV remote). Public release APKs are always built with no local `.env` so zero personal credentials are bundled.
 
-#### Build the TV APK (Remote-Free)
+#### Build the TV APK (Code-Split, Remote-Free)
 
 ```powershell
-$env:VITE_APK="1"; npm run build; Remove-Item Env:VITE_APK
+npm run build:apk
 .\android\build-apk.ps1
 ```
 

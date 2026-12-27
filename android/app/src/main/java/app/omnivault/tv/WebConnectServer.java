@@ -1110,7 +1110,7 @@ public class WebConnectServer {
                 + "<li>Tap <b>Copy Prompt for Sign In</b> below.</li>"
                 + "<li>Open an AI chatbot like <b>ChatGPT</b> or <b>Gemini</b>.</li>"
                 + "<li><b>Paste</b> the prompt and send it.</li>"
-                + "<li><b>Follow its step-by-step instructions</b> until you get your Client ID.</li>"
+                + "<li><b>Follow its step-by-step instructions</b> until you get your " + ("gdrive".equals(provider) ? "Client ID &amp; Client Secret" : "Client ID") + ".</li>"
                 + "</ol>"
                 + "<button id='copyBtn' class='btn primary' type='button'>Copy Prompt for Sign In</button>"
                 + "<div class='row'>"

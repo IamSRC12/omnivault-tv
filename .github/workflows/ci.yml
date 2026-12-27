@@ -29,5 +29,14 @@ jobs:
       - name: Type check
         run: npx tsc --noEmit
 
-      - name: Build single-file bundle
+      - name: Build single-file web bundle
         run: npm run build
+
+      - name: Build code-split APK bundle
+        run: npm run build:apk
+
+      - name: Verify code-split chunks exist
+        run: |
+          count=$(find dist/assets -name '*.js' | wc -l)
+          echo "Found $count split JS chunks in dist/assets"
+          test "$count" -ge 2

@@ -32,6 +32,11 @@ foreach ($p in @($DistHtml, $AndroidJar, $Aapt2, $D8, $ZipAlign, $ApkSigner)) {
     }
 }
 
+$SplitChunks = Get-ChildItem -Path (Join-Path $RepoRoot "dist\assets") -Filter "*.js" -ErrorAction SilentlyContinue
+if (-not $SplitChunks -or $SplitChunks.Count -lt 2) {
+    throw "dist/assets/ does not contain code-split JS chunks. Run 'npm run build:apk' before build-apk.ps1."
+}
+
 if (-not (Test-Path $Keystore)) {
     New-Item -ItemType Directory -Force -Path (Split-Path $Keystore) | Out-Null
     & keytool -genkeypair -v -keystore $Keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
