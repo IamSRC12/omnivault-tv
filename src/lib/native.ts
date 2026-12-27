@@ -71,6 +71,75 @@ export function isNativeRuntime(): boolean {
 
 const bridge = () => (isNativeRuntime() ? window.OmniVaultNative! : null);
 
+let nextReqId = 1;
+const pending = new Map<number, { resolve: (v: string) => void; reject: (e: Error) => void }>();
+if (typeof window !== "undefined") {
+  window.__ovResolve = (id: number, val: string) => {
+    const p = pending.get(id);
+    if (!p) return;
+    pending.delete(id);
+    p.resolve(val);
+  };
+  window.__ovReject = (id: number, err: string) => {
+    const p = pending.get(id);
+    if (!p) return;
+    pending.delete(id);
+    p.reject(new Error(err || "Native error"));
+  };
+}
+
+export function callNativeAsync<T>(invoke: (reqId: number) => void, fallback: T): Promise<T> {
+  if (!isNativeRuntime()) return Promise.resolve(fallback);
+  const id = nextReqId++;
+  return new Promise<T>((resolve, reject) => {
+    pending.set(id, {
+      resolve: (raw) => {
+        try {
+          resolve(JSON.parse(raw) as T);
+        } catch {
+          resolve(fallback);
+        }
+      },
+      reject,
+    });
+    try {
+      invoke(id);
+    } catch (e) {
+      pending.delete(id);
+      reject(e);
+    }
+  });
+}
+
+export const listNativeDirAsync = (path: string) =>
+  bridge()?.listDirAsync
+    ? callNativeAsync<NativeDirEntry[]>((id) => bridge()!.listDirAsync!(id, path), [])
+    : Promise.resolve(listNativeDir(path));
+
+export const getNativeMediaFilesAsync = (kind: "video" | "audio" | "image") =>
+  bridge()?.getMediaFilesAsync
+    ? callNativeAsync<NativeMediaEntry[]>((id) => bridge()!.getMediaFilesAsync!(id, kind), [])
+    : Promise.resolve([]);
+
+export const getNativeInstalledAppsAsync = () =>
+  bridge()?.getInstalledAppsAsync
+    ? callNativeAsync<NativeAppEntry[]>((id) => bridge()!.getInstalledAppsAsync!(id), [])
+    : Promise.resolve(getNativeInstalledApps());
+
+// Stream local files via WebView shouldInterceptRequest instead of Base64 or file://
+export const localFileStreamUrl = (path: string) =>
+  `https://appassets.omnivault.local/__local?path=${encodeURIComponent(path)}`;
+
+export async function readNativeBlobFast(path: string): Promise<Blob | null> {
+  if (!isNativeRuntime()) return null;
+  try {
+    const res = await fetch(localFileStreamUrl(path));
+    return res.ok ? await res.blob() : null;
+  } catch {
+    return readNativeBlob(path);
+  }
+}
+
 export function getDeviceInfo(): NativeDeviceInfo | null {
   try {
     const raw = bridge()?.getDeviceInfo();
@@ -176,7 +245,13 @@ export function readNativeBlob(path: string, maxBytes = 24 * 1024 * 1024): Blob 
   }
 }
 
-export const fileUri = (path: string) => (path.startsWith("file://") ? path : `file://${encodeURI(path).replace(/#/g, "%23")}`);
+export const fileUri = (path: string) => {
+  if (isNativeRuntime() && !path.startsWith("http://") && !path.startsWith("https://")) {
+    const clean = path.startsWith("file://") ? decodeURI(path.slice(7)) : path;
+    return localFileStreamUrl(clean);
+  }
+  return path.startsWith("file://") ? path : `file://${encodeURI(path).replace(/#/g, "%23")}`;
+};
 
 export const nativeWriteText = (path: string, content: string) => !!bridge()?.writeTextFile(path, content);
 export const nativeMakeDir = (parentPath: string, name: string) => !!bridge()?.makeDir(parentPath, name);

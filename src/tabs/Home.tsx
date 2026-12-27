@@ -5,7 +5,7 @@ import { overlayOpen, useRemote } from "@/lib/dpad";
 import { getDeviceInfo, isNativeRuntime } from "@/lib/native";
 import { go, toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
-import { bump, children, filesUnder, get, loadNativeDir, nativeStats, refreshNativeStorage, resolveImageUrl, vfsStore, volumeStats } from "@/lib/vfs";
+import { bump, children, filesUnder, get, loadNativeDirAsync, nativeStats, refreshNativeStorage, resolveImageUrl, vfsStore, volumeStats } from "@/lib/vfs";
 import { fmtSize, fmtTime, kindOf } from "@/lib/util";
 import { openItem, playVideo, resume } from "@/media/engine";
 
@@ -324,7 +324,7 @@ export default function Home() {
           <button
             key={name}
             onClick={() => {
-              if (isNativeRuntime() && name === "Downloads") loadNativeDir("downloads");
+              if (isNativeRuntime() && name === "Downloads") void loadNativeDirAsync("downloads");
               TILES[name].run();
             }}
             className="f-card card flex flex-col items-center justify-center gap-[0.64rem]"

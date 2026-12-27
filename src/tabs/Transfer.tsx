@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Cloud, Copy, ExternalLink, FolderOpen, Globe, LogOut, Network, Plus, RefreshCw, ShieldCheck, Trash2, Upload, Wifi } from "lucide-react";
+import { Check, Cloud, Copy, ExternalLink, FolderOpen, Globe, LogOut, Network, PackagePlus, Plus, RefreshCw, ShieldCheck, Trash2, Upload, Wifi } from "lucide-react";
 import { Btn, Ltr, Modal, PinPad, QR, Seg, Toggle } from "@/components/ui";
 import { createStore, go, toast, ui } from "@/lib/store";
-import { add, ensureCloudMount, ingestFiles, removeCloudMount, uniqueName, vfsStore } from "@/lib/vfs";
+import { nativeInstallApk } from "@/lib/native";
+import { openItem } from "@/media/engine";
+import { installApk } from "@/tabs/Apps";
+import { add, ensureCloudMount, findOrCreateNativeNode, get as getNode, ingestFiles, loadNativeDirAsync, removeCloudMount, uniqueName, vfsStore } from "@/lib/vfs";
 import {
   clearOAuthToken,
   cloudStore,
@@ -15,11 +18,13 @@ import {
   OAUTH_META,
   OAUTH_PROVIDERS,
   openOAuthPopup,
+  pollOneDriveDeviceLogin,
   removeWebDav,
   setOAuthClientId,
+  startOneDriveDeviceLogin,
   type OAuthProvider,
 } from "@/lib/cloud";
-import { fmtSize } from "@/lib/util";
+import { fmtSize, kindOf } from "@/lib/util";
 
 const getNativeBridge = () => (typeof window !== "undefined" ? window.OmniVaultNative : undefined);
 const isNativeEnv = () => isNativeCloudEnv();
@@ -49,11 +54,19 @@ setInterval(() => {
   } else xfer.set({ idle: s.idle - 1 });
 }, 1000);
 
+interface ReceivedItem {
+  id: string;
+  name: string;
+  size: number;
+  source: string;
+  realPath?: string;
+}
+
 function WebConnect() {
   const s = xfer.use();
   const [auth, setAuth] = useState(false);
   const [err, setErr] = useState("");
-  const [up, setUp] = useState<string[]>([]);
+  const [up, setUp] = useState<ReceivedItem[]>([]);
   const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const nativeBridge = getNativeBridge();
@@ -64,13 +77,16 @@ function WebConnect() {
 
   useEffect(() => {
     window.__onNativeUpload = (name: string, size: number, path?: string) => {
-      add("downloads", {
-        name: uniqueName("downloads", name),
-        size: size || 0,
-        mtime: Date.now(),
-        note: path ? `Received via Web Connect (${path})` : "Received via Web Connect",
-      });
-      setUp((u) => [`${name} · ${fmtSize(size || 0)} (phone)`, ...u]);
+      const id = path
+        ? findOrCreateNativeNode(path, name, size || 0, Date.now(), "downloads")
+        : add("downloads", {
+            name: uniqueName("downloads", name),
+            size: size || 0,
+            mtime: Date.now(),
+            note: "Received via Web Connect",
+          });
+      if (path) void loadNativeDirAsync("downloads");
+      setUp((u) => [{ id, name, size: size || 0, source: "phone", realPath: path }, ...u]);
       xfer.set({ idle: xfer.get().autoStop });
       toast(`Received ${name} in Download`);
     };
@@ -78,6 +94,33 @@ function WebConnect() {
       delete window.__onNativeUpload;
     };
   }, []);
+
+  const openReceived = (item: ReceivedItem) => {
+    const node = getNode(item.id);
+    if (node) {
+      if (kindOf(item.name) === "apk") {
+        if (hasRealServer && (item.realPath || node.realPath)) {
+          nativeInstallApk((item.realPath || node.realPath)!);
+        } else {
+          installApk(node.name, node.size, node.id);
+        }
+        return;
+      }
+      openItem(node.id, [node.id]);
+    } else {
+      go("Files", { dir: "downloads" });
+    }
+  };
+
+  const installReceived = (item: ReceivedItem) => {
+    const node = getNode(item.id);
+    const rp = item.realPath || node?.realPath;
+    if (hasRealServer && rp) {
+      nativeInstallApk(rp);
+      return;
+    }
+    installApk(item.name, item.size, item.id);
+  };
 
   const toggleServer = (on: boolean) => {
     const newPin = genPin();
@@ -121,8 +164,11 @@ function WebConnect() {
 
   const receive = (files: FileList | File[]) => {
     const list = Array.from(files);
-    ingestFiles(list, "downloads");
-    setUp((u) => [...list.map((f) => `${f.name} · ${fmtSize(f.size)}`), ...u]);
+    const ids = ingestFiles(list, "downloads");
+    setUp((u) => [
+      ...list.map((f, i) => ({ id: ids[i], name: f.name, size: f.size, source: "local" })),
+      ...u,
+    ]);
     xfer.set({ idle: s.autoStop });
   };
 
@@ -206,13 +252,42 @@ function WebConnect() {
               >
                 <Upload size={32} />
                 <span className="text-[1.07rem] font-bold">Drop files here to import into Download</span>
-                <span className="text-[0.86rem] text-muted">{hasRealServer ? "or scan the QR on your phone to upload over Wi-Fi" : "or click to browse local files"}</span>
+                <span className="text-[0.86rem] text-muted">{hasRealServer ? "Up to 2 GB per file — or scan the QR on your phone" : "or click to browse local files"}</span>
               </button>
               <input ref={input} type="file" multiple hidden onChange={(e) => e.target.files && receive(e.target.files)} />
-              <div className="mt-2 max-h-20 w-full overflow-auto">
-                {up.map((u, i) => <div key={i} className="mono text-[0.86rem] text-ink2">✓ {u}</div>)}
-              </div>
             </>
+          )}
+          {up.length > 0 && (
+            <div className="mt-3 w-full space-y-1.5 border-t border-line pt-2.5">
+              <div className="flex items-center justify-between text-[0.78rem] font-semibold uppercase tracking-wider text-muted">
+                <span>Received ({up.length})</span>
+                <Btn sm onClick={() => go("Files", { dir: "downloads" })}><FolderOpen size={12} /> Open Download</Btn>
+              </div>
+              <div className="max-h-36 space-y-1 overflow-auto">
+                {up.map((item, i) => {
+                  const isApk = /\.(apk|apks|xapk)$/i.test(item.name);
+                  return (
+                    <div key={`${item.id}-${i}`} className="flex items-center gap-2 rounded-xl bg-fill/50 px-3 py-1.5">
+                      <span className="min-w-0 flex-1 truncate text-[0.88rem] font-semibold text-ink">{item.name}</span>
+                      <span className="mono shrink-0 text-[0.78rem] text-muted">{fmtSize(item.size)}</span>
+                      {isApk && (
+                        <Btn sm kind="primary" onClick={() => installReceived(item)}>
+                          <PackagePlus size={12} /> Install
+                        </Btn>
+                      )}
+                      <Btn sm onClick={() => openReceived(item)}>
+                        <FolderOpen size={12} /> Open
+                      </Btn>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+          {up.length === 0 && hasRealServer && (
+            <div className="mt-2 flex w-full justify-end">
+              <Btn sm onClick={() => go("Files", { dir: "downloads" })}><FolderOpen size={12} /> Browse Received Files</Btn>
+            </div>
           )}
         </div>
       </div>
@@ -333,16 +408,34 @@ function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: (
   const [clientId, setClientId] = useState(() => getOAuthClientId(provider));
   const [copied, setCopied] = useState(false);
   const [launchState, setLaunchState] = useState<null | { mode: "popup" | "native"; url: string; blocked?: boolean }>(null);
+  const [device, setDevice] = useState<null | { user_code: string; verification_uri: string }>(null);
+  const [guideUrl, setGuideUrl] = useState("");
+  const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
+  const abortRef = useRef<AbortController | null>(null);
   const redirectUri = getOAuthRedirectUri(provider);
   const source = getOAuthClientSource(provider);
+
+  useEffect(() => () => { abortRef.current?.abort(); }, []);
+
+  useEffect(() => {
+    if (native && getNativeBridge()?.getCloudGuideUrl) {
+      setGuideUrl(getNativeBridge()!.getCloudGuideUrl!(provider));
+    }
+    const onReceived = (e: Event) => {
+      const d = (e as CustomEvent<{ provider: OAuthProvider; clientId: string }>).detail;
+      if (d?.provider === provider) setClientId(d.clientId);
+    };
+    window.addEventListener("omnivault-clientid-received", onReceived);
+    return () => window.removeEventListener("omnivault-clientid-received", onReceived);
+  }, [native, provider]);
 
   const saveId = () => {
     setOAuthClientId(provider, clientId);
     toast(`Saved ${meta.label} Client ID locally`);
   };
 
-  const signIn = () => {
+  const signIn = async () => {
     const trimmed = clientId.trim();
     if (!trimmed) {
       setErr(`Paste your ${meta.label} OAuth Client ID first.`);
@@ -350,14 +443,43 @@ function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: (
     }
     setErr("");
     setOAuthClientId(provider, trimmed);
+    setBusy(true);
     try {
-      const res = openOAuthPopup(provider, trimmed);
+      if (provider === "onedrive" && native) {
+        abortRef.current?.abort();
+        const ac = new AbortController();
+        abortRef.current = ac;
+        const dc = await startOneDriveDeviceLogin(trimmed);
+        setDevice({ user_code: dc.user_code, verification_uri: dc.verification_uri });
+        setBusy(false);
+        try {
+          await pollOneDriveDeviceLogin(trimmed, dc.device_code, dc.interval, ac.signal);
+          const mountId = ensureCloudMount({
+            cloudProvider: "onedrive",
+            cloudId: "oauth:onedrive",
+            name: "OneDrive (Live)",
+            rootPath: "root",
+          });
+          toast("OneDrive connected — loading files…");
+          window.dispatchEvent(new CustomEvent("omnivault-oauth-done", { detail: { provider: "onedrive", mountId } }));
+          onClose();
+          go("Files", { dir: mountId });
+        } catch (pollErr) {
+          if (!ac.signal.aborted) {
+            setErr(pollErr instanceof Error ? pollErr.message : String(pollErr));
+          }
+        }
+        return;
+      }
+      const res = await openOAuthPopup(provider, trimmed);
       setLaunchState(res);
       if (res.mode === "popup" && res.blocked) {
         setErr("Browser blocked the popup window. Allow popups for this site and click Sign in again.");
       }
     } catch (e) {
       setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
     }
   };
 
@@ -371,26 +493,42 @@ function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: (
   return (
     <Modal
       title={`${clientId.trim() ? "Sign in to" : "Setup"} ${meta.label}`}
-      sub="Bring your own OAuth 2.0 Client ID — zero hardcoded secrets"
-      onClose={onClose}
+      sub={provider === "onedrive" && native ? "Scan QR on your phone — zero remote typing" : "PKCE OAuth 2.0 — zero hardcoded secrets"}
+      onClose={() => { abortRef.current?.abort(); onClose(); }}
       width={620}
       footer={
         <>
-          <Btn onClick={onClose}>Close</Btn>
+          <Btn onClick={() => { abortRef.current?.abort(); onClose(); }}>Close</Btn>
           <Btn onClick={saveId} disabled={!clientId.trim()}>Save Client ID</Btn>
-          <Btn kind="solid" disabled={!clientId.trim()} onClick={signIn}>
-            <ExternalLink size={14} /> Sign in with {meta.shortLabel}
+          <Btn kind="solid" disabled={!clientId.trim() || busy} onClick={() => void signIn()}>
+            <ExternalLink size={14} /> {busy ? "Starting…" : `Sign in with ${meta.shortLabel}`}
           </Btn>
         </>
       }
     >
       <div className="space-y-3 text-[0.88rem]">
-        <div className="rounded-xl bg-fill/50 px-3.5 py-2.5 text-ink2">
-          <div>{meta.setupHint}</div>
-          <div className="mt-1.5 text-[0.8rem] text-muted">
-            Env variable option: <span className="mono text-ink">{meta.envKey}</span> (source: <span className="mono text-ink">{source}</span>).
+        {guideUrl ? (
+          <div className="flex items-center gap-4 rounded-xl border border-accent/35 bg-accent/10 p-3.5">
+            <div className="shrink-0 rounded-xl bg-white p-2">
+              <QR value={guideUrl} size={126} />
+            </div>
+            <div className="space-y-1 text-[0.84rem] text-ink2">
+              <div className="font-bold text-accent">Scan with Phone — 2-Minute AI Guided Setup</div>
+              <div>1. Scan QR → tap <b>Copy Prompt for Sign In</b></div>
+              <div>2. Open <b>ChatGPT</b> or <b>Gemini</b> and paste it</div>
+              <div>3. Follow the simple step-by-step guide</div>
+              <div>4. Paste the Client ID on your phone to send it straight to this TV</div>
+              <div className="mono pt-0.5 text-[0.74rem] text-muted">{guideUrl}</div>
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="rounded-xl bg-fill/50 px-3.5 py-2.5 text-ink2">
+            <div>{meta.setupHint}</div>
+            <div className="mt-1.5 text-[0.8rem] text-muted">
+              Env variable option: <span className="mono text-ink">{meta.envKey}</span> (source: <span className="mono text-ink">{source}</span>).
+            </div>
+          </div>
+        )}
 
         <div>
           <span className="mb-1 block text-[0.8rem] text-muted">Authorized Redirect URI (copy into your OAuth app)</span>
@@ -410,6 +548,19 @@ function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: (
             placeholder="Paste your OAuth Client ID (stored in localStorage)"
           />
         </label>
+
+        {device && (
+          <div className="flex items-center gap-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3">
+            <QR value={device.verification_uri} size={120} />
+            <div className="min-w-0 flex-1">
+              <div className="font-semibold text-emerald-300">Scan QR on your phone & enter code:</div>
+              <div className="mono my-1.5 text-[1.9rem] font-bold tracking-[0.18em] text-ink">{device.user_code}</div>
+              <div className="text-[0.82rem] text-ink2">
+                Or visit <span className="mono text-ink">{device.verification_uri}</span> — waiting for approval…
+              </div>
+            </div>
+          </div>
+        )}
 
         {launchState && launchState.mode === "popup" && !launchState.blocked && (
           <div className="flex items-center gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-emerald-200">

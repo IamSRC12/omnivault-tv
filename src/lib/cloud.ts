@@ -1,3 +1,4 @@
+import { callNativeAsync } from "./native";
 import { createStore, load, save } from "./store";
 
 export type CloudProvider = "webdav" | "gdrive" | "onedrive" | "dropbox";
@@ -27,9 +28,16 @@ export interface WebDavConn {
 
 export interface OAuthToken {
   accessToken: string;
+  refreshToken?: string;
   expiresAt?: number;
   obtainedAt: number;
 }
+
+const TOKEN_ENDPOINTS: Record<OAuthProvider, string> = {
+  gdrive: "https://oauth2.googleapis.com/token",
+  onedrive: "https://login.microsoftonline.com/common/oauth2/v2.0/token",
+  dropbox: "https://api.dropboxapi.com/oauth2/token",
+};
 
 export interface OAuthProviderMeta {
   id: OAuthProvider;
@@ -85,20 +93,43 @@ const SS_OAUTH_STATE = "ov.oauth.state";
 /** In-memory password cache for WebDAV accounts where user did NOT opt in to localStorage persistence. */
 const sessionPasswords = new Map<string, string>();
 
-function loadSessionTokens(): Partial<Record<OAuthProvider, OAuthToken>> {
+function loadStoredTokens(): Partial<Record<OAuthProvider, OAuthToken>> {
   try {
-    const raw = sessionStorage.getItem(SS_OAUTH_TOKENS);
+    if (isNativeCloudEnv() && window.OmniVaultNative?.loadCloudTokens) {
+      const raw = window.OmniVaultNative.loadCloudTokens();
+      if (raw) {
+        const parsed = JSON.parse(raw) as Partial<Record<OAuthProvider, OAuthToken>>;
+        if (parsed && typeof parsed === "object") return parsed;
+      }
+    }
+  } catch {
+    /* ignore */
+  }
+  try {
+    const raw = localStorage.getItem(SS_OAUTH_TOKENS) || sessionStorage.getItem(SS_OAUTH_TOKENS);
     return raw ? (JSON.parse(raw) as Partial<Record<OAuthProvider, OAuthToken>>) : {};
   } catch {
     return {};
   }
 }
 
-function saveSessionTokens(tokens: Partial<Record<OAuthProvider, OAuthToken>>) {
+function saveStoredTokens(tokens: Partial<Record<OAuthProvider, OAuthToken>>) {
+  const json = JSON.stringify(tokens);
   try {
-    sessionStorage.setItem(SS_OAUTH_TOKENS, JSON.stringify(tokens));
+    if (isNativeCloudEnv() && window.OmniVaultNative?.saveCloudTokens) {
+      window.OmniVaultNative.saveCloudTokens(json);
+    }
   } catch {
-    /* sandboxed storage */
+    /* ignore */
+  }
+  try {
+    localStorage.setItem(SS_OAUTH_TOKENS, json);
+  } catch {
+    try {
+      sessionStorage.setItem(SS_OAUTH_TOKENS, json);
+    } catch {
+      /* sandboxed storage */
+    }
   }
 }
 
@@ -124,7 +155,7 @@ export const cloudStore = createStore<{
 }>({
   webdavs: load<WebDavConn[]>(LS_WEBDAV_CONNS, []),
   oauthClients: load<Partial<Record<OAuthProvider, string>>>(LS_OAUTH_CLIENTS, {}),
-  tokens: loadSessionTokens(),
+  tokens: loadStoredTokens(),
 });
 
 // Hydrate any user-persisted WebDAV passwords into memory map
@@ -160,27 +191,30 @@ export function setOAuthClientId(provider: OAuthProvider, clientId: string) {
 export function getOAuthToken(provider: OAuthProvider): string | null {
   const t = cloudStore.get().tokens[provider];
   if (!t?.accessToken) return null;
-  if (t.expiresAt && Date.now() >= t.expiresAt) return null;
+  // Consider authenticated if token is unexpired OR a refresh token is available
+  if (t.expiresAt && Date.now() >= t.expiresAt && !t.refreshToken) return null;
   return t.accessToken;
 }
 
-export function saveOAuthToken(provider: OAuthProvider, accessToken: string, expiresInSec?: number) {
+export function saveOAuthToken(provider: OAuthProvider, accessToken: string, expiresInSec?: number, refreshToken?: string) {
+  const prev = cloudStore.get().tokens[provider];
   const next: Partial<Record<OAuthProvider, OAuthToken>> = {
     ...cloudStore.get().tokens,
     [provider]: {
       accessToken,
+      refreshToken: refreshToken || prev?.refreshToken,
       obtainedAt: Date.now(),
       expiresAt: expiresInSec ? Date.now() + expiresInSec * 1000 : undefined,
     },
   };
-  saveSessionTokens(next);
+  saveStoredTokens(next);
   cloudStore.set({ tokens: next });
 }
 
 export function clearOAuthToken(provider: OAuthProvider) {
   const next = { ...cloudStore.get().tokens };
   delete next[provider];
-  saveSessionTokens(next);
+  saveStoredTokens(next);
   cloudStore.set({ tokens: next });
 }
 
@@ -204,6 +238,53 @@ function makeStateNonce(provider: OAuthProvider): string {
   return val;
 }
 
+const pkceVerifiers = new Map<OAuthProvider, string>();
+
+function base64Url(bytes: Uint8Array): string {
+  let bin = "";
+  bytes.forEach((b) => (bin += String.fromCharCode(b)));
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+async function createPkcePair(provider: OAuthProvider) {
+  const raw = new Uint8Array(32);
+  crypto.getRandomValues(raw);
+  const verifier = base64Url(raw);
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
+  pkceVerifiers.set(provider, verifier);
+  try {
+    sessionStorage.setItem(`ov.pkce.${provider}`, verifier);
+    localStorage.setItem(`ov.pkce.${provider}`, verifier);
+  } catch {
+    /* ignore */
+  }
+  return { verifier, challenge: base64Url(new Uint8Array(digest)) };
+}
+
+export async function buildPkceAuthUrl(provider: OAuthProvider, clientId?: string): Promise<string> {
+  const id = (clientId ?? getOAuthClientId(provider)).trim();
+  const meta = OAUTH_META[provider];
+  const { challenge } = await createPkcePair(provider);
+  const params = new URLSearchParams({
+    client_id: id,
+    redirect_uri: getOAuthRedirectUri(provider),
+    response_type: "code",
+    scope: meta.scope,
+    state: makeStateNonce(provider),
+    code_challenge: challenge,
+    code_challenge_method: "S256",
+  });
+  if (provider === "gdrive") {
+    params.set("access_type", "offline");
+    params.set("prompt", "consent select_account");
+  } else if (provider === "dropbox") {
+    params.set("token_access_type", "offline");
+  } else if (provider === "onedrive") {
+    params.set("prompt", "select_account");
+  }
+  return `${meta.authUrl}?${params.toString()}`;
+}
+
 export function buildOAuthUrl(provider: OAuthProvider, clientId?: string): string {
   const id = (clientId ?? getOAuthClientId(provider)).trim();
   const meta = OAUTH_META[provider];
@@ -223,6 +304,107 @@ export function buildOAuthUrl(provider: OAuthProvider, clientId?: string): strin
   return `${meta.authUrl}?${params.toString()}`;
 }
 
+async function postTokenForm(url: string, params: Record<string, string>) {
+  const body = new URLSearchParams(params).toString();
+  if (isNativeCloudEnv() && window.OmniVaultNative?.httpFormPostAsync) {
+    const res = await callNativeAsync<{ status: number; body: string }>(
+      (id) => window.OmniVaultNative!.httpFormPostAsync!(id, url, body),
+      { status: 500, body: "{}" },
+    );
+    const data = JSON.parse(res.body || "{}");
+    if (res.status < 200 || res.status >= 300) {
+      throw new Error(data.error_description || data.error || `HTTP ${res.status}`);
+    }
+    return data;
+  }
+  const r = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body,
+  });
+  const data = await r.json();
+  if (!r.ok) {
+    throw new Error(data.error_description || data.error || `HTTP ${r.status}`);
+  }
+  return data;
+}
+
+export async function exchangeOAuthCode(provider: OAuthProvider, code: string) {
+  let verifier = pkceVerifiers.get(provider) || "";
+  if (!verifier) {
+    try {
+      verifier = sessionStorage.getItem(`ov.pkce.${provider}`) || localStorage.getItem(`ov.pkce.${provider}`) || "";
+    } catch {
+      /* ignore */
+    }
+  }
+  const clientId = getOAuthClientId(provider);
+  const params: Record<string, string> = {
+    grant_type: "authorization_code",
+    client_id: clientId,
+    code,
+    redirect_uri: getOAuthRedirectUri(provider),
+    code_verifier: verifier,
+  };
+  if (provider === "gdrive" && import.meta.env.VITE_GOOGLE_CLIENT_SECRET) {
+    params.client_secret = import.meta.env.VITE_GOOGLE_CLIENT_SECRET;
+  }
+  const data = await postTokenForm(TOKEN_ENDPOINTS[provider], params);
+  saveOAuthToken(provider, data.access_token, data.expires_in, data.refresh_token);
+  return data.access_token as string;
+}
+
+export async function getValidOAuthToken(provider: OAuthProvider): Promise<string | null> {
+  const t = cloudStore.get().tokens[provider];
+  if (!t?.accessToken) return null;
+  if (!t.expiresAt || Date.now() < t.expiresAt - 120_000) return t.accessToken;
+  if (!t.refreshToken) return null;
+  const params: Record<string, string> = {
+    grant_type: "refresh_token",
+    client_id: getOAuthClientId(provider),
+    refresh_token: t.refreshToken,
+  };
+  if (provider === "gdrive" && import.meta.env.VITE_GOOGLE_CLIENT_SECRET) {
+    params.client_secret = import.meta.env.VITE_GOOGLE_CLIENT_SECRET;
+  }
+  const data = await postTokenForm(TOKEN_ENDPOINTS[provider], params);
+  saveOAuthToken(provider, data.access_token, data.expires_in, data.refresh_token || t.refreshToken);
+  return data.access_token as string;
+}
+
+export async function startOneDriveDeviceLogin(clientId = getOAuthClientId("onedrive")) {
+  return (await postTokenForm(
+    "https://login.microsoftonline.com/common/oauth2/v2.0/devicecode",
+    { client_id: clientId, scope: "Files.ReadWrite offline_access User.Read" },
+  )) as { device_code: string; user_code: string; verification_uri: string; interval: number; expires_in: number };
+}
+
+export async function pollOneDriveDeviceLogin(
+  clientId: string,
+  deviceCode: string,
+  intervalSec: number,
+  signal: AbortSignal,
+): Promise<string> {
+  while (!signal.aborted) {
+    await new Promise((r) => setTimeout(r, Math.max(5, intervalSec) * 1000));
+    if (signal.aborted) throw new Error("Cancelled");
+    try {
+      const data = await postTokenForm(TOKEN_ENDPOINTS.onedrive, {
+        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+        client_id: clientId,
+        device_code: deviceCode,
+      });
+      saveOAuthToken("onedrive", data.access_token, data.expires_in, data.refresh_token);
+      return data.access_token as string;
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/authorization_pending|slow_down/i.test(msg)) continue;
+      throw e;
+    }
+  }
+  throw new Error("Cancelled");
+}
+
 export interface OAuthLaunchResult {
   mode: "popup" | "native";
   url: string;
@@ -230,17 +412,17 @@ export interface OAuthLaunchResult {
 }
 
 /**
- * Opens an OAuth 2.0 sign-in flow:
+ * Opens an OAuth 2.0 PKCE sign-in flow:
  * - On Laptop / Web: opens a centered 500x660 popup window (never a full tab).
  * - On APK (native bridge): launches loopback auth via `OmniVaultNative.openAuthUrl(url)`
  *   to avoid Google's `403 disallowed_useragent` inside WebViews.
  */
-export function openOAuthPopup(provider: OAuthProvider, clientId?: string): OAuthLaunchResult {
+export async function openOAuthPopup(provider: OAuthProvider, clientId?: string): Promise<OAuthLaunchResult> {
   const id = (clientId ?? getOAuthClientId(provider)).trim();
   if (!id) {
     throw new Error(`No OAuth Client ID configured for ${OAUTH_META[provider].label}.`);
   }
-  const url = buildOAuthUrl(provider, id);
+  const url = await buildPkceAuthUrl(provider, id);
   if (isNativeCloudEnv() && window.OmniVaultNative?.openAuthUrl) {
     window.OmniVaultNative.openAuthUrl(url);
     return { mode: "native", url };
@@ -564,6 +746,7 @@ interface OneDriveItem {
   lastModifiedDateTime?: string;
   folder?: object;
   file?: { mimeType?: string };
+  "@microsoft.graph.downloadUrl"?: string;
 }
 
 export async function listOneDrive(token: string, itemId = "root"): Promise<CloudEntry[]> {
@@ -571,7 +754,7 @@ export async function listOneDrive(token: string, itemId = "root"): Promise<Clou
     itemId === "root"
       ? "https://graph.microsoft.com/v1.0/me/drive/root/children"
       : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(itemId)}/children`;
-  const res = await fetch(`${base}?$top=200`, {
+  const res = await fetch(`${base}?$top=200&$select=id,name,size,lastModifiedDateTime,folder,file,@microsoft.graph.downloadUrl`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (res.status === 401) throw new Error("OneDrive session expired — sign in again.");
@@ -583,7 +766,7 @@ export async function listOneDrive(token: string, itemId = "root"): Promise<Clou
     size: Number(it.size) || 0,
     mtime: it.lastModifiedDateTime ? Date.parse(it.lastModifiedDateTime) || Date.now() : Date.now(),
     path: it.id,
-    href: `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(it.id)}/content`,
+    href: it["@microsoft.graph.downloadUrl"] || `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(it.id)}/content`,
     mime: it.file?.mimeType,
   }));
 }
@@ -650,13 +833,53 @@ export async function downloadDropbox(token: string, path: string): Promise<Blob
 
 /* ---------- Unified VFS Dispatchers ---------- */
 
+export async function resolveCloudDownloadTarget(
+  provider: OAuthProvider,
+  pathOrId: string,
+  cachedHref?: string,
+): Promise<{ url: string; headers: Record<string, string> }> {
+  const token = await getValidOAuthToken(provider);
+  if (!token) throw new Error(`${OAUTH_META[provider].label} session expired.`);
+  if (provider === "gdrive") {
+    return {
+      url: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(pathOrId)}?alt=media`,
+      headers: { Authorization: `Bearer ${token}` },
+    };
+  }
+  if (provider === "onedrive") {
+    if (cachedHref && cachedHref.startsWith("https://") && !cachedHref.includes("graph.microsoft.com")) {
+      return { url: cachedHref, headers: {} };
+    }
+    const r = await fetch(
+      `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(pathOrId)}?$select=@microsoft.graph.downloadUrl`,
+      { headers: { Authorization: `Bearer ${token}` } },
+    );
+    const data = await r.json();
+    if (data["@microsoft.graph.downloadUrl"]) {
+      return { url: data["@microsoft.graph.downloadUrl"], headers: {} };
+    }
+    return {
+      url: `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(pathOrId)}/content`,
+      headers: { Authorization: `Bearer ${token}` },
+    };
+  }
+  const r = await fetch("https://api.dropboxapi.com/2/files/get_temporary_link", {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: pathOrId }),
+  });
+  const data = await r.json();
+  if (!r.ok || !data.link) throw new Error("Dropbox temporary link failed.");
+  return { url: data.link as string, headers: {} };
+}
+
 export async function listCloudFolder(provider: CloudProvider, cloudId: string, pathOrHref = ""): Promise<CloudEntry[]> {
   if (provider === "webdav") {
     const conn = getWebDavConn(cloudId);
     if (!conn) throw new Error("WebDAV account is no longer configured. Re-add it in Transfer → LAN & Cloud.");
     return await listWebDav(conn, pathOrHref || conn.url);
   }
-  const token = getOAuthToken(provider);
+  const token = await getValidOAuthToken(provider);
   if (!token) throw new Error(`${getCloudDisplayName(provider)} is not signed in. Reconnect in Transfer → LAN & Cloud.`);
   if (provider === "gdrive") return await listGoogleDrive(token, pathOrHref || "root");
   if (provider === "onedrive") return await listOneDrive(token, pathOrHref || "root");
@@ -669,7 +892,7 @@ export async function downloadCloudFile(provider: CloudProvider, cloudId: string
     if (!conn) throw new Error("WebDAV account is no longer configured.");
     return await downloadWebDav(conn, pathOrHref);
   }
-  const token = getOAuthToken(provider);
+  const token = await getValidOAuthToken(provider);
   if (!token) throw new Error(`${getCloudDisplayName(provider)} is not signed in.`);
   if (provider === "gdrive") return await downloadGoogleDrive(token, pathOrHref);
   if (provider === "onedrive") return await downloadOneDrive(token, pathOrHref);

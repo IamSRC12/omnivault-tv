@@ -3,6 +3,7 @@
 interface ImportMetaEnv {
   readonly VITE_APK?: string;
   readonly VITE_GOOGLE_CLIENT_ID?: string;
+  readonly VITE_GOOGLE_CLIENT_SECRET?: string;
   readonly VITE_ONEDRIVE_CLIENT_ID?: string;
   readonly VITE_DROPBOX_CLIENT_ID?: string;
 }
@@ -14,11 +15,15 @@ interface ImportMeta {
 interface Window {
   __OMNIVAULT_NATIVE__?: boolean;
   __onNativeUpload?: (name: string, size: number, path?: string) => void;
-  __onNativeOAuth?: (provider: string, accessToken: string) => void;
+  __onNativeOAuth?: (provider: string, accessToken: string, code?: string) => void;
+  __onNativeCloudClientId?: (provider: string, clientId: string) => void;
   __onNativeDownload?: (name: string, size: number, url: string) => void;
+  __onCloudProgress?: (jobId: string, done: number, total: number) => void;
   __onPermissionsUpdated?: (json: string) => void;
   __ovNativeOk?: () => void;
   __ovNativeMenu?: () => void;
+  __ovResolve?: (reqId: number, json: string) => void;
+  __ovReject?: (reqId: number, err: string) => void;
   OmniVaultNative?: {
     isNative: () => boolean;
     logError?: (msg: string) => void;
@@ -31,7 +36,9 @@ interface Window {
     openInstallUnknownAppsSettings: () => void;
     getStorageStats: () => string;
     listDir: (path: string) => string;
+    listDirAsync?: (reqId: number, path: string) => void;
     getMediaFiles: (pathsJson: string, kind: string) => string;
+    getMediaFilesAsync?: (reqId: number, kind: string) => void;
     readTextFile: (path: string, maxBytes: number) => string;
     readFileBase64: (path: string, maxBytes: number) => string;
     writeTextFile: (path: string, content: string) => boolean;
@@ -41,13 +48,20 @@ interface Window {
     copyPath: (srcPath: string, destDir: string) => boolean;
     movePath: (srcPath: string, destDir: string) => boolean;
     getInstalledApps: () => string;
+    getInstalledAppsAsync?: (reqId: number) => void;
     openApp: (pkg: string) => boolean;
     backupApk: (pkg: string) => string;
     installApk: (path: string) => boolean;
     startWebConnect: (pin: string, port: number, idleSec: number) => string;
     stopWebConnect: () => void;
+    getCloudGuideUrl?: (provider: string) => string;
     openBrowser: (url: string) => void;
     openAuthUrl: (url: string) => void;
     uninstallApp: (pkg: string) => void;
+    saveCloudTokens?: (json: string) => void;
+    loadCloudTokens?: () => string;
+    httpFormPostAsync?: (reqId: number, url: string, formBody: string) => void;
+    downloadCloudToDisk?: (reqId: number, jobId: string, url: string, headersJson: string, fileName: string) => void;
+    registerCloudStream?: (upstreamUrl: string, authHeader: string) => string;
   };
 }

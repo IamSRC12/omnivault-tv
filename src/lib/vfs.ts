@@ -2,18 +2,19 @@ import { BlobReader, BlobWriter, ZipReader, configure } from "@zip.js/zip.js";
 import { artUrl } from "./art";
 import { downloadCloudFile, listCloudFolder, type CloudEntry, type CloudProvider } from "./cloud";
 import {
-  fileUri,
   getDeviceInfo,
   getNativeStorageStats,
   isNativeRuntime,
   listNativeDir,
+  listNativeDirAsync,
+  localFileStreamUrl,
   nativeCopy,
   nativeDelete,
   nativeMakeDir,
   nativeMove,
   nativeRename,
   nativeWriteText,
-  readNativeBlob,
+  readNativeBlobFast,
   readNativeText,
 } from "./native";
 import { createStore, toast } from "./store";
@@ -65,6 +66,7 @@ const HOUR = 3600e3;
 const now = Date.now();
 
 export const nodes = new Map<string, VNode>();
+const pathIndex = new Map<string, string>();
 export const vfsStore = createStore({ v: 0, ejected: false, vaultOpen: false });
 const childrenCache = new Map<string, VNode[]>();
 export const bump = () => {
@@ -73,13 +75,26 @@ export const bump = () => {
 };
 let nid = 1;
 
+function indexNode(node: VNode) {
+  nodes.set(node.id, node);
+  if (node.realPath) pathIndex.set(node.realPath, node.id);
+}
+
+function unindexNode(id: string) {
+  const prev = nodes.get(id);
+  if (prev?.realPath && pathIndex.get(prev.realPath) === id) {
+    pathIndex.delete(prev.realPath);
+  }
+  nodes.delete(id);
+}
+
 type Spec = { n: string; s?: number; k?: Spec[]; age?: number } & Partial<Omit<VNode, "name" | "size">>;
 
 function build(spec: Spec, parent: string | null): string {
   const id = spec.id ?? `n${nid++}`;
   const { n, s, k, age, ...rest } = spec;
   const r = (n.length * 37 + nid * 53) % 900;
-  nodes.set(id, {
+  indexNode({
     ...rest,
     id,
     name: n,
@@ -147,11 +162,13 @@ export function refreshNativeStorage() {
   });
   const intNode = nodes.get("internal");
   if (intNode && s.internalPath && intNode.realPath !== s.internalPath) {
-    nodes.set("internal", { ...intNode, realPath: s.internalPath });
+    if (intNode.realPath) pathIndex.delete(intNode.realPath);
+    indexNode({ ...intNode, realPath: s.internalPath });
   }
   const usbNode = nodes.get("usb");
   if (usbNode) {
-    nodes.set("usb", { ...usbNode, realPath: s.hasUsb ? s.usbPath : undefined, realLoaded: false });
+    if (usbNode.realPath) pathIndex.delete(usbNode.realPath);
+    indexNode({ ...usbNode, realPath: s.hasUsb ? s.usbPath : undefined, realLoaded: false });
   }
   bump();
 }
@@ -161,68 +178,87 @@ function registerWellKnown(path: string, id: string) {
   WELL_KNOWN_IDS.set(path.replace(/\/+$/, ""), id);
 }
 
+function applyNativeEntries(id: string, n: VNode, entries: Awaited<ReturnType<typeof listNativeDirAsync>>) {
+  const norm = n.realPath!.replace(/\/+$/, "");
+  if (id === "internal") {
+    registerWellKnown(`${norm}/Download`, "downloads");
+    registerWellKnown(`${norm}/Movies`, "movies");
+    registerWellKnown(`${norm}/Music`, "music");
+    registerWellKnown(`${norm}/Audiobooks`, "audiobooks");
+    registerWellKnown(`${norm}/Pictures`, "dcim");
+    registerWellKnown(`${norm}/Documents`, "docs");
+    registerWellKnown(`${norm}/.omnivault`, "vault");
+  }
+  const existingByPath = new Map<string, VNode>();
+  for (const c of children(id)) {
+    if (c.realPath) existingByPath.set(c.realPath, c);
+  }
+  const seen = new Set<string>();
+  for (const e of entries) {
+    const cleanPath = e.path.replace(/\/+$/, "");
+    const knownId = WELL_KNOWN_IDS.get(cleanPath);
+    if (knownId && knownId !== id && nodes.has(knownId)) {
+      const k = nodes.get(knownId)!;
+      if (k.realPath && k.realPath !== e.path) pathIndex.delete(k.realPath);
+      indexNode({ ...k, parent: id, name: e.name, mtime: e.mtime || k.mtime, realPath: e.path, count: e.isDir ? e.childCount : k.count });
+      seen.add(knownId);
+      continue;
+    }
+    const prev = existingByPath.get(e.path);
+    if (prev) {
+      indexNode({ ...prev, name: e.name, dir: e.isDir, size: e.size, mtime: e.mtime, hidden: e.hidden, count: e.isDir ? e.childCount : prev.count });
+      seen.add(prev.id);
+    } else {
+      const newId = `n${nid++}`;
+      indexNode({
+        id: newId,
+        name: e.name,
+        parent: id,
+        dir: e.isDir,
+        size: e.size,
+        count: e.isDir ? e.childCount : undefined,
+        mtime: e.mtime || Date.now(),
+        realPath: e.path,
+        realLoaded: false,
+        hidden: e.hidden,
+        archive: /\.(zip|rar|7z|tar|gz|bz2|cab)$/i.test(e.name) && !e.isDir ? true : undefined,
+        seed: e.name,
+      });
+      seen.add(newId);
+    }
+  }
+  for (const c of children(id)) {
+    if (!seen.has(c.id) && c.realPath && !["downloads", "movies", "music", "audiobooks", "dcim", "docs", "vault"].includes(c.id)) {
+      unindexNode(c.id);
+    }
+  }
+  indexNode({ ...n, realLoaded: true, mtime: Date.now() });
+  bump();
+}
+
+export async function loadNativeDirAsync(id: string): Promise<boolean> {
+  if (!isNativeRuntime()) return false;
+  try {
+    const n = nodes.get(id);
+    if (!n || !n.dir || !n.realPath) return false;
+    const entries = await listNativeDirAsync(n.realPath);
+    const fresh = nodes.get(id);
+    if (!fresh || !fresh.realPath) return false;
+    applyNativeEntries(id, fresh, entries);
+    return true;
+  } catch (err) {
+    console.error("loadNativeDirAsync failed", id, err);
+    return false;
+  }
+}
+
 export function loadNativeDir(id: string): boolean {
   if (!isNativeRuntime()) return false;
   try {
     const n = nodes.get(id);
     if (!n || !n.dir || !n.realPath) return false;
-    const norm = n.realPath.replace(/\/+$/, "");
-    // Keep well-known virtual IDs linked so tabs/bookmarks resolve cleanly
-    if (id === "internal") {
-      registerWellKnown(`${norm}/Download`, "downloads");
-      registerWellKnown(`${norm}/Movies`, "movies");
-      registerWellKnown(`${norm}/Music`, "music");
-      registerWellKnown(`${norm}/Audiobooks`, "audiobooks");
-      registerWellKnown(`${norm}/Pictures`, "dcim");
-      registerWellKnown(`${norm}/Documents`, "docs");
-      registerWellKnown(`${norm}/.omnivault`, "vault");
-    }
     const entries = listNativeDir(n.realPath);
-    const existingByPath = new Map<string, VNode>();
-    for (const c of children(id)) {
-      if (c.realPath) existingByPath.set(c.realPath, c);
-    }
-    const seen = new Set<string>();
-    for (const e of entries) {
-      const cleanPath = e.path.replace(/\/+$/, "");
-      const knownId = WELL_KNOWN_IDS.get(cleanPath);
-      if (knownId && knownId !== id && nodes.has(knownId)) {
-        const k = nodes.get(knownId)!;
-        nodes.set(knownId, { ...k, parent: id, name: e.name, mtime: e.mtime || k.mtime, realPath: e.path, count: e.isDir ? e.childCount : k.count });
-        seen.add(knownId);
-        continue;
-      }
-      const prev = existingByPath.get(e.path);
-      if (prev) {
-        nodes.set(prev.id, { ...prev, name: e.name, dir: e.isDir, size: e.size, mtime: e.mtime, hidden: e.hidden, count: e.isDir ? e.childCount : prev.count });
-        seen.add(prev.id);
-      } else {
-        const newId = `n${nid++}`;
-        nodes.set(newId, {
-          id: newId,
-          name: e.name,
-          parent: id,
-          dir: e.isDir,
-          size: e.size,
-          count: e.isDir ? e.childCount : undefined,
-          mtime: e.mtime || Date.now(),
-          realPath: e.path,
-          realLoaded: false,
-          hidden: e.hidden,
-          archive: /\.(zip|rar|7z|tar|gz|bz2|cab)$/i.test(e.name) && !e.isDir ? true : undefined,
-          seed: e.name,
-        });
-        seen.add(newId);
-      }
-    }
-    // Remove stale entries that no longer exist on disk (preserve virtual well-known dirs unless absent under internal)
-    for (const c of children(id)) {
-      if (!seen.has(c.id) && c.realPath && !["downloads", "movies", "music", "audiobooks", "dcim", "docs", "vault"].includes(c.id)) {
-        nodes.delete(c.id);
-      }
-    }
-    nodes.set(id, { ...n, realLoaded: true, mtime: Date.now() });
-    bump();
+    applyNativeEntries(id, n, entries);
     return true;
   } catch (err) {
     console.error("loadNativeDir failed", id, err);
@@ -231,11 +267,10 @@ export function loadNativeDir(id: string): boolean {
 }
 
 export function findOrCreateNativeNode(path: string, name: string, size: number, mtime: number, parentId = "internal"): string {
-  for (const n of nodes.values()) {
-    if (n.realPath === path) return n.id;
-  }
+  const hit = pathIndex.get(path);
+  if (hit && nodes.has(hit)) return hit;
   const id = `n${nid++}`;
-  nodes.set(id, {
+  indexNode({
     id,
     name,
     parent: parentId,
@@ -251,9 +286,9 @@ export function findOrCreateNativeNode(path: string, name: string, size: number,
 
 initRoots();
 
-/** Resolve an image preview URL for any VNode (real file:// URI on Fire TV, blob/procedural fallback on web). */
+/** Resolve an image preview URL for any VNode (WebView virtual stream on Fire TV, blob/procedural fallback on web). */
 export function resolveImageUrl(n: VNode, w = 640, h = 360): string {
-  if (n.realPath && isNativeRuntime()) return fileUri(n.realPath);
+  if (n.realPath && isNativeRuntime()) return localFileStreamUrl(n.realPath);
   if (n.url) return n.url;
   if (n.artSeed) return artUrl(n.artSeed, n.artVariant ?? 0, w, h);
   return artUrl(n.seed ?? n.name, n.artVariant ?? 0, w, h);
@@ -354,7 +389,7 @@ export function add(parent: string, partial: Partial<VNode> & { name: string }) 
       if (nativeWriteText(target, partial.text)) realPath = target;
     }
   }
-  nodes.set(id, { dir: false, size: partial.blob?.size ?? 0, mtime: Date.now(), seed: partial.name, ...partial, realPath, id, parent });
+  indexNode({ dir: false, size: partial.blob?.size ?? 0, mtime: Date.now(), seed: partial.name, ...partial, realPath, id, parent });
   bump();
   return id;
 }
@@ -368,7 +403,8 @@ export function update(id: string, patch: Partial<VNode>) {
       realPath = `${parentDir}/${patch.name}`;
     }
   }
-  nodes.set(id, { ...n, ...patch, realPath });
+  if (n.realPath && n.realPath !== realPath) pathIndex.delete(n.realPath);
+  indexNode({ ...n, ...patch, realPath });
   bump();
 }
 export function copy(id: string, dest: string, name?: string): string {
@@ -403,7 +439,7 @@ export function destroy(id: string) {
     refreshNativeStorage();
   }
   children(id).forEach((c) => destroy(c.id));
-  nodes.delete(id);
+  unindexNode(id);
   bump();
 }
 export function trash(ids: string[]) {
@@ -413,7 +449,7 @@ export function trash(ids: string[]) {
     if (isNativeRuntime() && n.realPath) {
       // On real Fire TV storage, delete permanently when confirmed (free real disk space immediately!)
       nativeDelete(n.realPath);
-      nodes.delete(id);
+      unindexNode(id);
       refreshNativeStorage();
       bump();
       return;
@@ -441,7 +477,7 @@ export function isWritable(dir: string) {
 export async function getBlob(n: VNode): Promise<Blob> {
   if (n.blob) return n.blob;
   if (n.realPath && isNativeRuntime()) {
-    const b = readNativeBlob(n.realPath);
+    const b = await readNativeBlobFast(n.realPath);
     if (b) return b;
   }
   if (n.load) return n.load();

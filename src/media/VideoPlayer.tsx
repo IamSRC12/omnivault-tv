@@ -24,6 +24,7 @@ import {
 import { Btn, Layer } from "@/components/ui";
 import { hash32, rng } from "@/lib/art";
 import { focusFirst, useRemote } from "@/lib/dpad";
+import { isNativeRuntime, localFileStreamUrl } from "@/lib/native";
 import { go, load, save, toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
 import { children, get } from "@/lib/vfs";
@@ -560,7 +561,9 @@ function Player({ id }: { id: string }) {
   const globalVol = ui.use().volume;
   const full = mode === "full";
   const node = get(id)!;
-  const src = useMemo(() => (node.blob ? URL.createObjectURL(node.blob) : undefined), [node.blob]);
+  const blobUrl = useMemo(() => (node.blob ? URL.createObjectURL(node.blob) : undefined), [node.blob]);
+  useEffect(() => () => { if (blobUrl) URL.revokeObjectURL(blobUrl); }, [blobUrl]);
+  const src = blobUrl ?? node.url ?? (node.realPath && isNativeRuntime() ? localFileStreamUrl(node.realPath) : undefined);
   const saved = resume.get().pos[id];
   const init = startAt ?? (saved && saved.p < saved.d - 5 ? saved.p : 0);
   const video = useRef<HTMLVideoElement>(null);

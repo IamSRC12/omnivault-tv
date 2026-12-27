@@ -22,7 +22,8 @@ export function createStore<T extends object>(init: T) {
     subs.forEach((f) => f());
   };
   const use = () => useSyncExternalStore(subscribe, get);
-  return { get, set, subscribe, use };
+  const useSelect = <R,>(sel: (s: T) => R) => useSyncExternalStore(subscribe, () => sel(state));
+  return { get, set, subscribe, use, useSelect };
 }
 
 export function load<T>(key: string, fallback: T): T {

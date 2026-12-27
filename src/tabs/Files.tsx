@@ -1,8 +1,8 @@
-import { useEffect, useRef, useState, type PointerEvent as RPE } from "react";
+import { memo, useEffect, useRef, useState, type PointerEvent as RPE } from "react";
 import { argon2idAsync } from "@noble/hashes/argon2.js";
 import { gcm } from "@noble/ciphers/aes.js";
 import {
-  Archive, ArchiveRestore, AppWindow, Check, ClipboardPaste, Cloud, Columns2, Copy, CornerLeftUp, Database, EyeOff, File, FileText, Film, Folder, FolderInput, FolderPlus, HardDrive, Image, Info, Lock, MoreHorizontal, Music, Network, Package, PencilLine, Plus, RefreshCw, RotateCcw, Rows2, Search as SearchIcon, Send, Shield, SquareTerminal, Trash2, Usb, X, Eye, ListChecks, Regex,
+  Archive, ArchiveRestore, AppWindow, Check, ClipboardPaste, Cloud, Columns2, Copy, CornerLeftUp, Database, Download, EyeOff, File, FileText, Film, Folder, FolderInput, FolderPlus, HardDrive, Image, Info, Lock, MoreHorizontal, Music, Network, Package, PencilLine, Plus, RefreshCw, RotateCcw, Rows2, Search as SearchIcon, Send, Shield, SquareTerminal, Trash2, Usb, X, Eye, ListChecks, Regex,
 } from "lucide-react";
 import { ActionMenu, Btn, Ltr, PinPad, Seg } from "@/components/ui";
 import { overlayOpen, useRemote } from "@/lib/dpad";
@@ -10,7 +10,8 @@ import { createStore, go, toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
 import * as vfs from "@/lib/vfs";
 import { VNode } from "@/lib/vfs";
-import { getCloudDisplayName } from "@/lib/cloud";
+import { getCloudDisplayName, resolveCloudDownloadTarget, type OAuthProvider } from "@/lib/cloud";
+import { callNativeAsync, isNativeRuntime } from "@/lib/native";
 import { fmtDate, fmtSize, kindOf, toHex } from "@/lib/util";
 import { openItem, quickLook } from "@/media/engine";
 import { startJob } from "@/files/jobs";
@@ -68,9 +69,55 @@ function fetchCloudFolder(dir: string, force = false) {
 function setDir(i: number, dir: string) {
   files.set((s) => ({ panes: s.panes.map((p, k) => (k === i ? { ...p, tabs: p.tabs.map((t, n) => (n === p.active ? dir : t)) } : p)), selection: [], cursor: "", focusPane: i }));
   const target = vfs.get(dir);
-  if (target?.realPath && !target.realLoaded) vfs.loadNativeDir(dir);
+  if (target?.realPath && !target.realLoaded) void vfs.loadNativeDirAsync(dir);
   if (target?.archive) vfs.mountZip(dir).then((ok) => !ok && toast("Password protected — use Extract to unlock"));
   if (target?.cloudProvider && target.dir && !target.cloudLoaded) fetchCloudFolder(dir);
+}
+
+let cloudDlSeq = 1;
+async function downloadCloudToDevice(n: VNode) {
+  if (!n.cloudProvider || !n.cloudId || n.dir) return;
+  const label = getCloudDisplayName(n.cloudProvider);
+  if (isNativeRuntime() && n.cloudProvider !== "webdav" && window.OmniVaultNative?.downloadCloudToDisk) {
+    try {
+      const target = await resolveCloudDownloadTarget(n.cloudProvider as OAuthProvider, n.cloudPath || n.cloudHref || "", n.cloudHref);
+      const jobId = `cdl-${cloudDlSeq++}`;
+      const prevProg = window.__onCloudProgress;
+      let lastPct = -1;
+      window.__onCloudProgress = (id, done, total) => {
+        if (id === jobId && total > 0) {
+          const pct = Math.floor((done / total) * 100);
+          if (pct >= lastPct + 20) {
+            lastPct = pct;
+            toast(`Downloading ${n.name}… ${pct}%`, undefined, 2000);
+          }
+        }
+        prevProg?.(id, done, total);
+      };
+      toast(`Downloading ${n.name} to /Download…`);
+      try {
+        const res = await callNativeAsync<{ path: string; name: string; size: number }>(
+          (reqId) => window.OmniVaultNative!.downloadCloudToDisk!(reqId, jobId, target.url, JSON.stringify(target.headers), n.name),
+          { path: "", name: n.name, size: 0 },
+        );
+        await vfs.loadNativeDirAsync("downloads");
+        toast(`Saved ${res.name || n.name} to /Download`);
+      } finally {
+        window.__onCloudProgress = prevProg;
+      }
+      return;
+    } catch (err) {
+      toast(`${label} download failed: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+  }
+  toast(`Downloading ${n.name} from ${label}…`);
+  try {
+    await vfs.fetchCloudFileBlob(n.id);
+    toast(`Downloaded ${n.name}`);
+  } catch (err) {
+    toast(`${label} download failed: ${err instanceof Error ? err.message : String(err)}`);
+  }
 }
 
 function listing(dir: string): VNode[] {
@@ -153,16 +200,17 @@ function GridThumb({ n }: { n: VNode }) {
 }
 
 /* ---------- Rows ---------- */
-function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode; pane: number; view: View; prefix?: string; onOpen: (n: VNode, siblings: string[]) => void; siblings: string[]; autofocus?: boolean }) {
-  const s = files.use();
+const Row = memo(function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode; pane: number; view: View; prefix?: string; onOpen: (n: VNode, siblings: string[]) => void; siblings: string[]; autofocus?: boolean }) {
+  const sel = files.useSelect((s) => s.selection.includes(n.id));
+  const dual = files.useSelect((s) => s.dual);
   const t = theme.get();
-  const sel = s.selection.includes(n.id);
   const fresh = Date.now() - n.mtime < 864e5;
   const inVault = vfs.rootOf(n.id) === "vault";
   const onTreeKey = (e: React.KeyboardEvent) => {
     if (view !== "Tree") return;
+    const expanded = files.get().expanded;
     if (e.key === "ArrowRight" && (n.dir || n.archive)) {
-      if (!s.expanded.includes(n.id)) {
+      if (!expanded.includes(n.id)) {
         e.preventDefault();
         e.stopPropagation();
         if (n.archive) vfs.mountZip(n.id);
@@ -170,7 +218,7 @@ function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode;
         files.set((st) => ({ expanded: [...st.expanded, n.id] }));
       }
     } else if (e.key === "ArrowLeft") {
-      if ((n.dir || n.archive) && s.expanded.includes(n.id)) {
+      if ((n.dir || n.archive) && expanded.includes(n.id)) {
         e.preventDefault();
         e.stopPropagation();
         files.set((st) => ({ expanded: st.expanded.filter((x) => x !== n.id) }));
@@ -190,9 +238,10 @@ function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode;
     "data-pane": pane,
     "data-autofocus": autofocus || undefined,
     onClick: () => {
-      if (s.selectMode) {
+      const st = files.get();
+      if (st.selectMode) {
         files.set({
-          selection: sel ? s.selection.filter((x) => x !== n.id) : [...s.selection, n.id],
+          selection: sel ? st.selection.filter((x) => x !== n.id) : [...st.selection, n.id],
           focusPane: pane,
           cursor: n.id,
         });
@@ -213,7 +262,8 @@ function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode;
       aria-label={`Select ${n.name}`}
       onClick={(e) => {
         e.stopPropagation();
-        files.set({ selection: sel ? s.selection.filter((x) => x !== n.id) : [...s.selection, n.id], focusPane: pane, cursor: n.id });
+        const st = files.get();
+        files.set({ selection: sel ? st.selection.filter((x) => x !== n.id) : [...st.selection, n.id], focusPane: pane, cursor: n.id });
       }}
       className={`flex shrink-0 items-center justify-center rounded-md ${view === "Large" ? "h-10 w-10" : "h-6 w-6"} ${sel ? "bg-accent !text-[#0a0b0e]" : "text-ink2"}`}
     >
@@ -252,7 +302,7 @@ function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode;
         {n.traversal && <span className="block text-[0.78rem] text-accent">Blocked: path traversal</span>}
       </span>
       {view !== "Large" && <span className="mono w-[5.4rem] shrink-0 text-end text-[0.82rem] text-ink2">{size}</span>}
-      {view === "Detail" && !s.dual && (
+      {view === "Detail" && !dual && (
         <>
           <span className="w-[4.6rem] shrink-0 text-[0.82rem] text-muted uppercase">{n.dir ? "folder" : kindOf(n.name)}</span>
           <span className="w-[7.7rem] shrink-0 text-end text-[0.82rem] text-muted">{fmtDate(n.mtime, t.dateFormat)}</span>
@@ -260,7 +310,7 @@ function Row({ n, pane, view, prefix, onOpen, siblings, autofocus }: { n: VNode;
       )}
     </button>
   );
-}
+});
 
 function treeRows(dir: string, expanded: string[], prefix = "", out: { n: VNode; prefix: string; siblings: string[] }[] = []) {
   const list = listing(dir);
@@ -286,6 +336,20 @@ function Pane({ idx, onOpen }: { idx: number; onOpen: (pane: number, n: VNode, s
   const siblings = list.map((n) => n.id);
   const open = (n: VNode, sib: string[]) => onOpen(idx, n, sib);
   const isTrash = dir === "trash";
+  const [scrollTop, setScrollTop] = useState(0);
+  const rafRef = useRef(0);
+  useEffect(() => { setScrollTop(0); }, [dir]);
+  const windowing = view !== "Tree" && view !== "Grid" && list.length > 60;
+  const ROW_PX = view === "Large" ? 66 : 42;
+  const startIdx = windowing ? Math.max(0, Math.floor(scrollTop / ROW_PX) - 8) : 0;
+  const endIdx = windowing ? Math.min(list.length, startIdx + 30) : list.length;
+  const visibleList = windowing ? list.slice(startIdx, endIdx) : list;
+  const onListScroll = (e: React.UIEvent<HTMLDivElement>) => {
+    if (!windowing) return;
+    const st = e.currentTarget.scrollTop;
+    if (rafRef.current) cancelAnimationFrame(rafRef.current);
+    rafRef.current = requestAnimationFrame(() => setScrollTop(st));
+  };
   return (
     <section className={`card flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden ${s.dual && s.focusPane === idx ? "!border-ink/35" : ""}`} aria-label={`Pane ${idx + 1}`}>
       <div className="flex items-center gap-1.5 border-b border-line px-2 py-1.5">
@@ -304,7 +368,7 @@ function Pane({ idx, onOpen }: { idx: number; onOpen: (pane: number, n: VNode, s
       {locked ? (
         <VaultGate />
       ) : (
-        <div className="min-h-0 flex-1 overflow-auto p-1.5">
+        <div className="min-h-0 flex-1 overflow-auto p-1.5" onScroll={onListScroll}>
           {path[0]?.id === "vault" && (
             <div className="mb-1 flex flex-wrap items-center gap-2 px-2 py-1">
               <span className="text-[0.82rem] text-muted">Names encrypted · content encryption and FLAG_SECURE simulated</span>
@@ -327,6 +391,7 @@ function Pane({ idx, onOpen }: { idx: number; onOpen: (pane: number, n: VNode, s
             </button>
           )}
           <div className={`${view === "Grid" ? `grid gap-2.5 p-1.5 ${s.dual && s.split === "side" ? "grid-cols-3" : "grid-cols-6"}` : ""} ${s.privacy && path[0]?.id === "vault" ? "blur-md select-none" : ""}`}>
+            {windowing && startIdx > 0 && <div style={{ height: startIdx * ROW_PX }} aria-hidden />}
             {view === "Tree"
               ? treeRows(dir, s.expanded).map((r, ri) => (
                   <div key={r.n.id} className="flex items-center">
@@ -335,10 +400,10 @@ function Pane({ idx, onOpen }: { idx: number; onOpen: (pane: number, n: VNode, s
                     </div>
                   </div>
                 ))
-              : list.map((n, li) => (
+              : visibleList.map((n, li) => (
                   <div key={n.id} className={view === "Grid" ? "" : "flex items-center gap-1"}>
                     <div className="min-w-0 flex-1">
-                      <Row n={n} pane={idx} view={view} siblings={siblings} onOpen={open} autofocus={idx === s.focusPane && path.length <= 1 && li === 0} />
+                      <Row n={n} pane={idx} view={view} siblings={siblings} onOpen={open} autofocus={idx === s.focusPane && path.length <= 1 && startIdx + li === 0} />
                     </div>
                     {isTrash && view !== "Grid" && (
                       <>
@@ -348,6 +413,7 @@ function Pane({ idx, onOpen }: { idx: number; onOpen: (pane: number, n: VNode, s
                     )}
                   </div>
                 ))}
+            {windowing && endIdx < list.length && <div style={{ height: (list.length - endIdx) * ROW_PX }} aria-hidden />}
           </div>
           {!list.length && (
             <div className="py-10 text-center text-[0.93rem] text-muted">
@@ -420,7 +486,7 @@ export default function Files() {
     if (n.note === "locked") return quickLook(n.id, siblings);
     if (files.get().views[dirOf(pane)] === "Tree" || (!files.get().views[dirOf(pane)] && files.get().view === "Tree")) {
       if (n.dir || n.archive) {
-        if (n.realPath && !n.realLoaded) vfs.loadNativeDir(n.id);
+        if (n.realPath && !n.realLoaded) void vfs.loadNativeDirAsync(n.id);
         if (n.archive) vfs.mountZip(n.id);
         if (n.cloudProvider && n.dir && !n.cloudLoaded) fetchCloudFolder(n.id);
         files.set((st) => ({ expanded: st.expanded.includes(n.id) ? st.expanded.filter((x) => x !== n.id) : [...st.expanded, n.id] }));
@@ -434,19 +500,35 @@ export default function Files() {
     if (/\.\d{3}$/.test(n.name)) return setDlg({ t: "extract", ids: [n.id] });
     if (!n.blob && n.cloudProvider && n.cloudId) {
       const label = getCloudDisplayName(n.cloudProvider);
-      toast(`Downloading ${n.name} from ${label}…`);
-      void vfs
-        .fetchCloudFileBlob(n.id)
-        .then(() => {
-          const freshNode = vfs.get(n.id);
-          if (freshNode?.archive) {
+      const fk = kindOf(n.name);
+      // Instant video/audio streaming via direct CDN URL or WebConnectServer /cloud-stream proxy
+      if (n.cloudProvider !== "webdav" && (fk === "video" || fk === "audio")) {
+        toast(`Streaming ${n.name} from ${label}…`);
+        void resolveCloudDownloadTarget(n.cloudProvider as OAuthProvider, n.cloudPath || n.cloudHref || "", n.cloudHref)
+          .then((target) => {
+            let playUrl = target.url;
+            const auth = target.headers.Authorization ?? "";
+            if (auth && isNativeRuntime() && window.OmniVaultNative?.registerCloudStream) {
+              const proxied = window.OmniVaultNative.registerCloudStream(target.url, auth);
+              if (proxied) playUrl = proxied;
+            }
+            vfs.update(n.id, { url: playUrl });
+            openItem(n.id, siblings);
+          })
+          .catch((err) => toast(`${label} stream failed: ${err instanceof Error ? err.message : String(err)}`));
+        return;
+      }
+      void downloadCloudToDevice(n).then(() => {
+        const freshNode = vfs.get(n.id);
+        if (freshNode?.blob) {
+          if (freshNode.archive) {
             setDir(pane, n.id);
             focusRow(pane);
           } else {
             openItem(n.id, siblings);
           }
-        })
-        .catch((err) => toast(`${label} download failed: ${err instanceof Error ? err.message : String(err)}`));
+        }
+      });
       return;
     }
     openItem(n.id, siblings);
@@ -666,6 +748,9 @@ export default function Files() {
           onClose={() => setDlg(null)}
           items={[
             { label: "QuickLook", icon: <Eye size={16} />, disabled: !m0 || m0.dir, run: () => quickLook(m0!.id, listing(m0!.parent!).filter((x) => !x.dir).map((x) => x.id)) },
+            ...(m0?.cloudProvider && !m0.dir
+              ? [{ label: "Download to /Download", icon: <Download size={16} />, run: () => void downloadCloudToDevice(m0) }]
+              : []),
             {
               label: s.selection.includes(menuTargets[0] ?? activeCursor) ? "Deselect" : "Multi-Select",
               icon: <Check size={16} />,

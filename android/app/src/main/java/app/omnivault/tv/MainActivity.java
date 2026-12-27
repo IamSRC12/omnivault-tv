@@ -5,10 +5,12 @@ import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ContentResolver;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
 import android.content.pm.PackageManager;
+import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.net.Uri;
@@ -19,6 +21,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.StatFs;
 import android.os.SystemClock;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.util.Base64;
 import android.util.Log;
@@ -35,6 +38,7 @@ import android.webkit.MimeTypeMap;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -48,13 +52,25 @@ import java.io.ByteArrayOutputStream;
 import java.io.File;
 import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
+import java.io.OutputStream;
+import java.io.RandomAccessFile;
 import java.lang.ref.WeakReference;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.net.URLConnection;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Native Android TV (Google TV / Mi TV) & Amazon Fire TV (Fire OS, API 21–35) host for OmniVault.
@@ -67,13 +83,16 @@ import java.util.Locale;
 public class MainActivity extends Activity {
 
     private static final String TAG = "OmniVault";
-    private static final String ENTRY_URL = "file:///android_asset/index.html";
+    private static final String APP_ORIGIN = "https://appassets.omnivault.local";
+    private static final String ENTRY_URL = APP_ORIGIN + "/index.html";
     private static final int OBSIDIAN_BG = Color.parseColor("#090A0D");
     private static final long BACK_EXIT_WINDOW_MS = 2000L;
     private static final int FILE_CHOOSER_REQUEST = 1001;
     private static final int PERMISSION_REQUEST = 1002;
 
     private static WeakReference<MainActivity> activeInstance = new WeakReference<>(null);
+
+    private final ExecutorService ioPool = Executors.newFixedThreadPool(4);
 
     private FrameLayout rootLayout;
     private WebView webView;
@@ -121,15 +140,32 @@ public class MainActivity extends Activity {
 
             @Override
             public void onOAuthCallback(String provider, String accessToken, String code) {
-                if (accessToken != null && !accessToken.isEmpty()) {
-                    notifyNativeOAuth(provider, accessToken);
-                } else if (code != null && !code.isEmpty()) {
-                    notifyNativeOAuth(provider, code);
-                }
+                final String cleanProvider = provider != null && provider.contains(":") ? provider.split(":")[0] : (provider != null ? provider : "");
                 runOnUiThread(() -> {
+                    if (webView != null) {
+                        String js = "window.__OMNIVAULT_NATIVE__=true;"
+                                + "window.__onNativeOAuth && window.__onNativeOAuth("
+                                + JSONObject.quote(cleanProvider) + ","
+                                + JSONObject.quote(accessToken != null ? accessToken : "") + ","
+                                + JSONObject.quote(code != null ? code : "") + ");";
+                        webView.evaluateJavascript(js, null);
+                    }
                     Intent bringFront = new Intent(MainActivity.this, MainActivity.class);
                     bringFront.addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT | Intent.FLAG_ACTIVITY_SINGLE_TOP);
                     startActivity(bringFront);
+                });
+            }
+
+            @Override
+            public void onCloudClientIdReceived(String provider, String clientId) {
+                runOnUiThread(() -> {
+                    if (webView != null) {
+                        String js = "window.__onNativeCloudClientId && window.__onNativeCloudClientId("
+                                + JSONObject.quote(provider) + ","
+                                + JSONObject.quote(clientId) + ");";
+                        webView.evaluateJavascript(js, null);
+                    }
+                    Toast.makeText(MainActivity.this, "Client ID received from phone!", Toast.LENGTH_SHORT).show();
                 });
             }
 
@@ -148,7 +184,8 @@ public class MainActivity extends Activity {
 
         webView = new WebView(this);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            WebView.setWebContentsDebuggingEnabled(true);
+            boolean debuggable = (getApplicationInfo().flags & ApplicationInfo.FLAG_DEBUGGABLE) != 0;
+            WebView.setWebContentsDebuggingEnabled(debuggable);
         }
         webView.setBackgroundColor(OBSIDIAN_BG);
         webView.setVerticalScrollBarEnabled(false);
@@ -183,6 +220,36 @@ public class MainActivity extends Activity {
 
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                Uri uri = request != null ? request.getUrl() : null;
+                if (uri == null || !"appassets.omnivault.local".equals(uri.getHost())) {
+                    return super.shouldInterceptRequest(view, request);
+                }
+                String path = uri.getPath();
+                if (path == null || "/".equals(path)) path = "/index.html";
+
+                // 1. Stream local device files directly with HTTP Range support (replaces Base64 & file://)
+                if ("/__local".equals(path)) {
+                    String filePath = uri.getQueryParameter("path");
+                    if (filePath == null || filePath.isEmpty()) return null;
+                    File f = new File(filePath);
+                    if (!f.exists() || !f.isFile() || !f.canRead()) return null;
+                    return buildLocalFileResponse(f, request.getRequestHeaders());
+                }
+
+                // 2. Serve code-split Vite assets from android_asset/
+                try {
+                    String assetPath = path.startsWith("/") ? path.substring(1) : path;
+                    InputStream is = getAssets().open(assetPath);
+                    String mime = guessAssetMime(assetPath);
+                    String encoding = isBinaryAsset(assetPath) ? null : "UTF-8";
+                    return new WebResourceResponse(mime, encoding, is);
+                } catch (Exception e) {
+                    return null;
+                }
+            }
+
+            @Override
             public boolean shouldOverrideUrlLoading(WebView view, String url) {
                 return handleUrl(url);
             }
@@ -194,7 +261,7 @@ public class MainActivity extends Activity {
 
             private boolean handleUrl(String url) {
                 if (url == null) return false;
-                if (url.startsWith("file:///android_asset/") || url.startsWith("blob:") || url.startsWith("data:")) {
+                if (url.startsWith(APP_ORIGIN) || url.startsWith("file:///android_asset/") || url.startsWith("blob:") || url.startsWith("data:")) {
                     return false;
                 }
                 if (url.startsWith("http://") || url.startsWith("https://")) {
@@ -364,6 +431,241 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void runAsync(final int reqId, final Callable<String> task) {
+        ioPool.execute(() -> {
+            try {
+                final String json = task.call();
+                runOnUiThread(() -> {
+                    if (webView != null) {
+                        webView.evaluateJavascript(
+                                "window.__ovResolve && window.__ovResolve(" + reqId + "," + JSONObject.quote(json) + ");",
+                                null
+                        );
+                    }
+                });
+            } catch (final Exception e) {
+                final String msg = e.getMessage() != null ? e.getMessage() : e.toString();
+                runOnUiThread(() -> {
+                    if (webView != null) {
+                        webView.evaluateJavascript(
+                                "window.__ovReject && window.__ovReject(" + reqId + "," + JSONObject.quote(msg) + ");",
+                                null
+                        );
+                    }
+                });
+            }
+        });
+    }
+
+    private WebResourceResponse buildLocalFileResponse(File f, Map<String, String> reqHeaders) {
+        try {
+            String mime = guessLocalMime(f.getName());
+            long totalLen = f.length();
+            Map<String, String> headers = new HashMap<>();
+            headers.put("Access-Control-Allow-Origin", APP_ORIGIN);
+            headers.put("Cache-Control", "no-store");
+            headers.put("Accept-Ranges", "bytes");
+
+            String rangeHeader = null;
+            if (reqHeaders != null) {
+                for (Map.Entry<String, String> entry : reqHeaders.entrySet()) {
+                    if ("range".equalsIgnoreCase(entry.getKey())) {
+                        rangeHeader = entry.getValue();
+                        break;
+                    }
+                }
+            }
+
+            if (rangeHeader != null && rangeHeader.startsWith("bytes=") && totalLen > 0) {
+                String spec = rangeHeader.substring(6).trim();
+                int dash = spec.indexOf('-');
+                if (dash >= 0) {
+                    String startStr = spec.substring(0, dash).trim();
+                    String endStr = spec.substring(dash + 1).trim();
+                    long start = startStr.isEmpty() ? 0 : Long.parseLong(startStr);
+                    long end = endStr.isEmpty() ? totalLen - 1 : Math.min(totalLen - 1, Long.parseLong(endStr));
+                    if (startStr.isEmpty() && !endStr.isEmpty()) {
+                        long suffix = Long.parseLong(endStr);
+                        start = Math.max(0, totalLen - suffix);
+                        end = totalLen - 1;
+                    }
+                    if (start >= 0 && start <= end && end < totalLen) {
+                        final long rangeLen = end - start + 1;
+                        final RandomAccessFile raf = new RandomAccessFile(f, "r");
+                        raf.seek(start);
+                        InputStream rangeStream = new InputStream() {
+                            private long remaining = rangeLen;
+                            @Override
+                            public int read() throws IOException {
+                                if (remaining <= 0) return -1;
+                                int b = raf.read();
+                                if (b >= 0) remaining--;
+                                return b;
+                            }
+                            @Override
+                            public int read(byte[] b, int off, int len) throws IOException {
+                                if (remaining <= 0) return -1;
+                                int toRead = (int) Math.min(len, remaining);
+                                int n = raf.read(b, off, toRead);
+                                if (n > 0) remaining -= n;
+                                return n;
+                            }
+                            @Override
+                            public void close() throws IOException {
+                                raf.close();
+                            }
+                        };
+                        headers.put("Content-Range", "bytes " + start + "-" + end + "/" + totalLen);
+                        headers.put("Content-Length", String.valueOf(rangeLen));
+                        return new WebResourceResponse(mime, null, 206, "Partial Content", headers, rangeStream);
+                    }
+                }
+            }
+
+            headers.put("Content-Length", String.valueOf(totalLen));
+            return new WebResourceResponse(mime, null, 200, "OK", headers, new FileInputStream(f));
+        } catch (Exception e) {
+            Log.w(TAG, "buildLocalFileResponse failed: " + f.getAbsolutePath(), e);
+            return null;
+        }
+    }
+
+    private static String guessLocalMime(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return "video/mp4";
+        if (lower.endsWith(".mkv")) return "video/x-matroska";
+        if (lower.endsWith(".webm")) return "video/webm";
+        if (lower.endsWith(".mov")) return "video/quicktime";
+        if (lower.endsWith(".avi")) return "video/x-msvideo";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".flac")) return "audio/flac";
+        if (lower.endsWith(".wav")) return "audio/wav";
+        if (lower.endsWith(".m4a") || lower.endsWith(".m4b")) return "audio/mp4";
+        if (lower.endsWith(".ogg") || lower.endsWith(".opus")) return "audio/ogg";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".json")) return "application/json";
+        if (lower.endsWith(".txt") || lower.endsWith(".srt") || lower.endsWith(".vtt") || lower.endsWith(".lrc")) return "text/plain";
+        String guessed = URLConnection.guessContentTypeFromName(name);
+        return guessed != null ? guessed : "application/octet-stream";
+    }
+
+    private static String guessAssetMime(String p) {
+        String lower = p.toLowerCase(Locale.US);
+        if (lower.endsWith(".html")) return "text/html";
+        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
+        if (lower.endsWith(".css")) return "text/css";
+        if (lower.endsWith(".wasm")) return "application/wasm";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".woff2")) return "font/woff2";
+        if (lower.endsWith(".woff")) return "font/woff";
+        if (lower.endsWith(".json")) return "application/json";
+        return "application/octet-stream";
+    }
+
+    private static boolean isBinaryAsset(String p) {
+        String lower = p.toLowerCase(Locale.US);
+        return lower.endsWith(".wasm") || lower.endsWith(".png") || lower.endsWith(".jpg")
+                || lower.endsWith(".jpeg") || lower.endsWith(".webp") || lower.endsWith(".woff2")
+                || lower.endsWith(".woff") || lower.endsWith(".gif");
+    }
+
+    private String listDirFast(String path) throws Exception {
+        File dir = new File(path == null || path.isEmpty()
+                ? Environment.getExternalStorageDirectory().getAbsolutePath() : path);
+        File[] entries = dir.listFiles();
+        JSONArray arr = new JSONArray();
+        if (entries != null) {
+            Arrays.sort(entries, (a, b) -> {
+                if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
+                return a.getName().compareToIgnoreCase(b.getName());
+            });
+            for (File f : entries) {
+                boolean isDir = f.isDirectory();
+                JSONObject o = new JSONObject();
+                o.put("name", f.getName());
+                o.put("path", f.getAbsolutePath());
+                o.put("isDir", isDir);
+                o.put("size", isDir ? 0L : f.length());
+                // Omit f.list() childCount scan — biggest source of folder-open lag
+                o.put("mtime", f.lastModified());
+                o.put("hidden", f.isHidden() || f.getName().startsWith("."));
+                o.put("readable", f.canRead());
+                arr.put(o);
+            }
+        }
+        return arr.toString();
+    }
+
+    private String queryMediaStore(String kind) throws Exception {
+        JSONArray out = new JSONArray();
+        ContentResolver cr = getContentResolver();
+        Uri uri = "video".equals(kind) ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                : "audio".equals(kind) ? MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
+        String[] cols = {
+                MediaStore.MediaColumns.DISPLAY_NAME,
+                MediaStore.MediaColumns.DATA,
+                MediaStore.MediaColumns.SIZE,
+                MediaStore.MediaColumns.DATE_MODIFIED
+        };
+        try (Cursor c = cr.query(uri, cols, null, null, MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
+            if (c != null) {
+                int iName = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
+                int iData = c.getColumnIndex(MediaStore.MediaColumns.DATA);
+                int iSize = c.getColumnIndex(MediaStore.MediaColumns.SIZE);
+                int iMod = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
+                int count = 0;
+                while (c.moveToNext() && count < 500) {
+                    String fullPath = iData >= 0 ? c.getString(iData) : null;
+                    if (fullPath == null) continue;
+                    File f = new File(fullPath);
+                    if (!f.exists()) continue;
+                    JSONObject o = new JSONObject();
+                    o.put("name", iName >= 0 && c.getString(iName) != null ? c.getString(iName) : f.getName());
+                    o.put("path", fullPath);
+                    o.put("parentPath", f.getParent() != null ? f.getParent() : "");
+                    o.put("size", iSize >= 0 ? c.getLong(iSize) : f.length());
+                    o.put("mtime", iMod >= 0 ? c.getLong(iMod) * 1000L : f.lastModified());
+                    out.put(o);
+                    count++;
+                }
+            }
+        }
+        return out.toString();
+    }
+
+    private String listInstalledAppsFast() throws Exception {
+        JSONArray arr = new JSONArray();
+        PackageManager pm = getPackageManager();
+        List<PackageInfo> pkgs = pm.getInstalledPackages(0);
+        for (PackageInfo pi : pkgs) {
+            ApplicationInfo ai = pi.applicationInfo;
+            if (ai == null) continue;
+            JSONObject o = new JSONObject();
+            o.put("pkg", pi.packageName);
+            CharSequence label = pm.getApplicationLabel(ai);
+            o.put("name", label != null ? label.toString() : pi.packageName);
+            o.put("ver", pi.versionName != null ? pi.versionName : "1.0");
+            long size = (ai.sourceDir != null) ? new File(ai.sourceDir).length() : 0L;
+            o.put("size", size);
+            boolean isSystem = (ai.flags & (ApplicationInfo.FLAG_SYSTEM | ApplicationInfo.FLAG_UPDATED_SYSTEM_APP)) != 0;
+            o.put("system", isSystem);
+            o.put("sideload", !isSystem);
+            o.put("disabled", !ai.enabled);
+            o.put("perms", new JSONArray());
+            arr.put(o);
+        }
+        return arr.toString();
+    }
+
     /** JavaScript bridge exposed to the web app as `window.OmniVaultNative`. */
     public class NativeBridge {
 
@@ -399,6 +701,18 @@ public class MainActivity extends Activity {
             if (webConnectServer != null) {
                 webConnectServer.stop();
             }
+        }
+
+        @JavascriptInterface
+        public String getCloudGuideUrl(String provider) {
+            if (webConnectServer == null) return "";
+            if (!webConnectServer.isRunning()) {
+                webConnectServer.start("", 8088, 900); // auto-stops after 15 min idle
+            }
+            String ip = WebConnectServer.detectLocalIpAddress();
+            int port = webConnectServer.getPort();
+            String safe = ("onedrive".equals(provider) || "dropbox".equals(provider)) ? provider : "gdrive";
+            return "http://" + ip + ":" + port + "/cloud-guide?provider=" + safe;
         }
 
         @JavascriptInterface
@@ -527,36 +841,145 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String listDir(String path) {
             try {
-                File dir = new File(path == null || path.isEmpty()
-                        ? Environment.getExternalStorageDirectory().getAbsolutePath() : path);
-                File[] entries = dir.listFiles();
-                JSONArray arr = new JSONArray();
-                if (entries != null) {
-                    Arrays.sort(entries, (a, b) -> {
-                        if (a.isDirectory() != b.isDirectory()) return a.isDirectory() ? -1 : 1;
-                        return a.getName().compareToIgnoreCase(b.getName());
-                    });
-                    for (File f : entries) {
-                        JSONObject o = new JSONObject();
-                        o.put("name", f.getName());
-                        o.put("path", f.getAbsolutePath());
-                        o.put("isDir", f.isDirectory());
-                        o.put("size", f.isDirectory() ? 0L : f.length());
-                        if (f.isDirectory()) {
-                            String[] kids = f.list();
-                            o.put("childCount", kids != null ? kids.length : 0);
-                        }
-                        o.put("mtime", f.lastModified());
-                        o.put("hidden", f.isHidden() || f.getName().startsWith("."));
-                        o.put("readable", f.canRead());
-                        arr.put(o);
-                    }
-                }
-                return arr.toString();
+                return listDirFast(path);
             } catch (Exception e) {
                 Log.w(TAG, "listDir failed: " + path, e);
                 return "[]";
             }
+        }
+
+        @JavascriptInterface
+        public void listDirAsync(int reqId, String path) {
+            runAsync(reqId, () -> listDirFast(path));
+        }
+
+        @JavascriptInterface
+        public void getMediaFilesAsync(int reqId, String kind) {
+            runAsync(reqId, () -> queryMediaStore(kind));
+        }
+
+        @JavascriptInterface
+        public void getInstalledAppsAsync(int reqId) {
+            runAsync(reqId, () -> listInstalledAppsFast());
+        }
+
+        @JavascriptInterface
+        public void saveCloudTokens(String json) {
+            getSharedPreferences("ov_cloud_tokens", MODE_PRIVATE)
+                    .edit()
+                    .putString("tokens", json != null ? json : "{}")
+                    .apply();
+        }
+
+        @JavascriptInterface
+        public String loadCloudTokens() {
+            return getSharedPreferences("ov_cloud_tokens", MODE_PRIVATE)
+                    .getString("tokens", "{}");
+        }
+
+        @JavascriptInterface
+        public void httpFormPostAsync(int reqId, String urlStr, String formBody) {
+            runAsync(reqId, () -> {
+                HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                conn.setRequestMethod("POST");
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(20000);
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                byte[] payload = (formBody != null ? formBody : "").getBytes(StandardCharsets.UTF_8);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(payload);
+                }
+                int code = conn.getResponseCode();
+                InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while (is != null && (n = is.read(buf)) > 0) bos.write(buf, 0, n);
+                conn.disconnect();
+                JSONObject res = new JSONObject();
+                res.put("status", code);
+                res.put("body", new String(bos.toByteArray(), StandardCharsets.UTF_8));
+                return res.toString();
+            });
+        }
+
+        @JavascriptInterface
+        public void downloadCloudToDisk(int reqId, String jobId, String urlStr, String headersJson, String fileName) {
+            runAsync(reqId, () -> {
+                File dlDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                if (dlDir == null || (!dlDir.exists() && !dlDir.mkdirs())) {
+                    dlDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                }
+                if (dlDir != null && !dlDir.exists()) dlDir.mkdirs();
+                String safeName = (fileName != null ? fileName : "download.bin").replaceAll("[\\\\/:*?\"<>|]", "_");
+                File outFile = new File(dlDir, safeName);
+                int dup = 1;
+                while (outFile.exists()) {
+                    int dot = safeName.lastIndexOf('.');
+                    String base = dot > 0 ? safeName.substring(0, dot) : safeName;
+                    String ext = dot > 0 ? safeName.substring(dot) : "";
+                    outFile = new File(dlDir, base + " (" + dup++ + ")" + ext);
+                }
+                HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                conn.setInstanceFollowRedirects(true);
+                conn.setConnectTimeout(15000);
+                conn.setReadTimeout(30000);
+                if (headersJson != null && !headersJson.isEmpty()) {
+                    JSONObject hdrs = new JSONObject(headersJson);
+                    Iterator<String> it = hdrs.keys();
+                    while (it.hasNext()) {
+                        String k = it.next();
+                        conn.setRequestProperty(k, hdrs.optString(k, ""));
+                    }
+                }
+                int status = conn.getResponseCode();
+                if (status < 200 || status >= 300) {
+                    conn.disconnect();
+                    throw new IOException("HTTP " + status);
+                }
+                long total = conn.getContentLengthLong();
+                long done = 0;
+                long lastEmit = 0;
+                byte[] buf = new byte[65536];
+                try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(outFile)) {
+                    int n;
+                    while ((n = is.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                        done += n;
+                        long now = System.currentTimeMillis();
+                        if (now - lastEmit > 250) {
+                            lastEmit = now;
+                            final long d = done, t = total;
+                            runOnUiThread(() -> {
+                                if (webView != null) {
+                                    webView.evaluateJavascript(
+                                            "window.__onCloudProgress && window.__onCloudProgress("
+                                                    + JSONObject.quote(jobId != null ? jobId : "") + "," + d + "," + t + ");",
+                                            null
+                                    );
+                                }
+                            });
+                        }
+                    }
+                } finally {
+                    conn.disconnect();
+                }
+                JSONObject res = new JSONObject();
+                res.put("path", outFile.getAbsolutePath());
+                res.put("name", outFile.getName());
+                res.put("size", done);
+                return res.toString();
+            });
+        }
+
+        @JavascriptInterface
+        public String registerCloudStream(String upstreamUrl, String authHeader) {
+            if (webConnectServer == null) return "";
+            if (!webConnectServer.isRunning()) {
+                webConnectServer.start("", 8088, 600);
+            }
+            return webConnectServer.registerCloudStream(upstreamUrl, authHeader);
         }
 
         @JavascriptInterface
@@ -935,6 +1358,10 @@ public class MainActivity extends Activity {
     private void launchAuthUrl(String rawUrl) {
         String url = normalizeExternalUrl(rawUrl);
         if (url == null) return;
+        // Ensure loopback server is listening on 127.0.0.1:8088 for the OAuth callback
+        if (webConnectServer != null && !webConnectServer.isRunning()) {
+            webConnectServer.start("", 8088, 600);
+        }
         // Prefer an external system browser for OAuth (avoids Google's WebView disallowed_useragent),
         // falling back to our in-app BrowserActivity on TV devices without a separate browser.
         Intent viewIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
@@ -1265,6 +1692,7 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        ioPool.shutdownNow();
         centerHandler.removeCallbacks(centerLongPressRunnable);
         centerDownActive = false;
         if (webConnectServer != null) {

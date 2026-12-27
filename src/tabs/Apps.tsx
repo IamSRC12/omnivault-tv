@@ -2,10 +2,10 @@ import { useEffect, useState } from "react";
 import { Archive, Check, FileSearch, PackagePlus, Power, Share2, Trash2 } from "lucide-react";
 import { ActionMenu, Btn, Ltr, Modal, QR, Seg, Toggle } from "@/components/ui";
 import { overlayOpen, useRemote } from "@/lib/dpad";
-import { getDeviceIp, getNativeInstalledApps, isNativeRuntime, nativeBackupApk, nativeInstallApk, nativeOpenApp, nativeUninstallApp } from "@/lib/native";
+import { getDeviceIp, getNativeInstalledAppsAsync, isNativeRuntime, nativeBackupApk, nativeInstallApk, nativeOpenApp, nativeUninstallApp } from "@/lib/native";
 import { createStore, toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
-import { add, children, destroy, get, loadNativeDir, uniqueName, vfsStore } from "@/lib/vfs";
+import { add, children, destroy, get, loadNativeDirAsync, uniqueName, vfsStore } from "@/lib/vfs";
 import { fmtSize, sha256hex, synthBytes } from "@/lib/util";
 
 export interface AppInfo { pkg: string; name: string; ver: string; size: number; system?: boolean; sideload?: boolean; disabled?: boolean; perms: string[] }
@@ -18,10 +18,10 @@ export const apps = createStore<{ list: AppInfo[]; loaded: boolean }>({
 
 export function refreshInstalledApps() {
   if (!isNativeRuntime()) return;
-  setTimeout(() => {
-    const list = getNativeInstalledApps().sort((a, b) => b.size - a.size);
+  void getNativeInstalledAppsAsync().then((raw) => {
+    const list = [...raw].sort((a, b) => b.size - a.size);
     apps.set({ list, loaded: true });
-  }, 50);
+  });
 }
 
 export const installer = createStore<{ pkg: null | { name: string; size: number; fileId?: string } }>({ pkg: null });
@@ -131,7 +131,7 @@ export default function Apps() {
   useEffect(() => {
     if (isActive && isNativeRuntime() && !apps.get().loaded) {
       refreshInstalledApps();
-      loadNativeDir("downloads");
+      void loadNativeDirAsync("downloads");
     }
   }, [isActive]);
   useEffect(() => {
@@ -155,7 +155,7 @@ export default function Apps() {
       targets.forEach((a) => {
         if (nativeBackupApk(a.pkg)) ok++;
       });
-      loadNativeDir("downloads");
+      void loadNativeDirAsync("downloads");
       toast(`Backed up ${ok} APK${ok === 1 ? "" : "s"} to /sdcard/Download`);
     } else {
       targets.forEach((a) => add("downloads", { name: uniqueName("downloads", `${a.name.replace(/\s+/g, "_")}_${a.ver}.apk`), size: a.size }));
@@ -255,7 +255,7 @@ export default function Apps() {
               run: () => {
                 if (isNativeRuntime()) {
                   const saved = nativeBackupApk(menuApp.pkg);
-                  loadNativeDir("downloads");
+                  void loadNativeDirAsync("downloads");
                   toast(saved ? `Backed up ${menuApp.name} to /sdcard/Download` : `Could not back up ${menuApp.name}`);
                 } else {
                   add("downloads", { name: uniqueName("downloads", `${menuApp.name.replace(/\s+/g, "_")}_${menuApp.ver}.apk`), size: menuApp.size });
@@ -280,8 +280,8 @@ export default function Apps() {
       {share && (
         <Modal title={`Share ${share.name}`} onClose={() => setShare(null)} width={380}>
           <div className="flex flex-col items-center gap-3">
-            <QR value={`http://${devIp}:8080/apk/${share.pkg}`} size={190} />
-            <Ltr className="mono text-[0.86rem]">http://{devIp}:8080/apk/{share.pkg}</Ltr>
+            <QR value={`http://${devIp}:8088/apk/${share.pkg}`} size={190} />
+            <Ltr className="mono text-[0.86rem]">http://{devIp}:8088/apk/{share.pkg}</Ltr>
             <Toggle label="Require Web Connect PIN" on onChange={() => toast("Start Web Connect in Transfer tab to serve over LAN")} />
           </div>
         </Modal>

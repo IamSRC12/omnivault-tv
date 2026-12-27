@@ -19,9 +19,9 @@ import {
   X,
 } from "lucide-react";
 import { Bar, Btn, Ltr, Seg, Toggle } from "@/components/ui";
-import { artUrl } from "@/lib/art";
+import { hash32 } from "@/lib/art";
 import { useRemote } from "@/lib/dpad";
-import { getDeviceInfo, getNativeMediaFiles, isNativeRuntime } from "@/lib/native";
+import { getNativeMediaFilesAsync, isNativeRuntime } from "@/lib/native";
 import { adjustVolume, toast, ui } from "@/lib/store";
 import { children, filesUnder, findOrCreateNativeNode, get, ingestFiles, nodes, pathString, resolveImageUrl, vfsStore, VNode } from "@/lib/vfs";
 import { fmtTime, kindOf } from "@/lib/util";
@@ -45,43 +45,60 @@ import {
 } from "@/media/engine";
 import hero from "@/assets/hero.jpg";
 
-function library(kind: "video" | "audio"): VNode[] {
-  const seen = new Map<string, VNode>();
-  if (isNativeRuntime()) {
-    const roots = new Set<string>();
-    const info = getDeviceInfo();
-    if (info?.internalPath) roots.add(info.internalPath);
-    const usb = get("usb")?.realPath;
-    if (usb) roots.add(usb);
-    // Always auto-detect across all storage (no manual folder restriction needed)
-    if (roots.size) {
-      getNativeMediaFiles([...roots], kind).forEach((m) => {
-        const id = findOrCreateNativeNode(m.path, m.name, m.size, m.mtime, "internal");
-        const n = get(id);
-        if (n) seen.set(n.id, n);
-      });
-    }
+const mediaCache = new Map<"video" | "audio", VNode[]>();
+
+function useMediaLibrary(kind: "video" | "audio", active: boolean, allowKey: string, vfsVer: number) {
+  const [nativeItems, setNativeItems] = useState<VNode[]>(() => mediaCache.get(kind) ?? []);
+  useEffect(() => {
+    if (!active || !isNativeRuntime()) return;
+    let alive = true;
+    void getNativeMediaFilesAsync(kind).then((list) => {
+      if (!alive) return;
+      const nodesList = list
+        .map((m) => get(findOrCreateNativeNode(m.path, m.name, m.size, m.mtime, "internal")))
+        .filter((x): x is VNode => Boolean(x));
+      mediaCache.set(kind, nodesList);
+      setNativeItems(nodesList);
+    });
+    return () => {
+      alive = false;
+    };
+  }, [kind, active]);
+
+  return useMemo(() => {
+    if (!active) return [];
+    if (isNativeRuntime()) return nativeItems;
+    const seen = new Map<string, VNode>();
+    const allowed = allowKey ? allowKey.split(",") : [];
+    allowed.forEach((f) => get(f) && filesUnder(f).forEach((n) => kindOf(n.name) === kind && seen.set(n.id, n)));
+    nodes.forEach((n) => n.note === "dropped" && kindOf(n.name) === kind && seen.set(n.id, n));
     return [...seen.values()];
-  }
-  const allowed = mediaAllow.get().folders;
-  allowed.forEach((f) => get(f) && filesUnder(f).forEach((n) => kindOf(n.name) === kind && seen.set(n.id, n)));
-  nodes.forEach((n) => n.note === "dropped" && kindOf(n.name) === kind && seen.set(n.id, n));
-  return [...seen.values()];
+  }, [kind, active, nativeItems, allowKey, vfsVer]);
 }
 
 const title = (n: VNode) => n.name.replace(/\.[^.]+$/, "");
 
+const GRADIENTS = [
+  "linear-gradient(135deg,#1c2436,#6e4b25)",
+  "linear-gradient(135deg,#251924,#7c4236)",
+  "linear-gradient(135deg,#0f2329,#28585b)",
+  "linear-gradient(135deg,#191d30,#464d6d)",
+];
+
 export function Art({ name, size = 44 }: { name: string; size?: number }) {
-  const src = useMemo(() => artUrl(name, 0, Math.max(96, size * 2), Math.max(96, size * 2)), [name, size]);
+  const bg = GRADIENTS[hash32(name) % GRADIENTS.length];
   return (
-    <img
-      src={src}
-      alt=""
-      width={size}
-      height={size}
-      className="shrink-0 rounded-lg border border-white/10 object-cover"
-      style={{ width: `${(size / 14).toFixed(2)}rem`, height: `${(size / 14).toFixed(2)}rem` }}
-    />
+    <div
+      className="flex shrink-0 items-center justify-center rounded-lg border border-white/10 font-bold text-white/80"
+      style={{
+        background: bg,
+        width: `${(size / 14).toFixed(2)}rem`,
+        height: `${(size / 14).toFixed(2)}rem`,
+        fontSize: `${Math.max(0.75, (size / 28)).toFixed(2)}rem`,
+      }}
+    >
+      {name.slice(0, 1).toUpperCase()}
+    </div>
   );
 }
 
@@ -239,9 +256,10 @@ function MusicView({ books }: { books: boolean }) {
   const isActive = ui.use().tab === "Media";
   const vfsVer = vfsStore.use().v;
   const allowKey = mediaAllow.use().folders.join(",");
+  const audioAll = useMediaLibrary("audio", isActive, allowKey, vfsVer);
   const list = useMemo(
-    () => (isActive ? library("audio").filter((n) => n.name.endsWith(".m4b") === books) : []),
-    [isActive, books, vfsVer, allowKey],
+    () => audioAll.filter((n) => n.name.endsWith(".m4b") === books),
+    [audioAll, books],
   );
   const cur = get(m.queue[m.index]);
   const sleep = m.sleepAt ? Math.ceil((m.sleepAt - Date.now()) / 60000) : 0;
@@ -483,10 +501,7 @@ export default function Media() {
   useRemote("ff", () => seekMusic(music.get().time + 10), isActive && music.get().visible);
 
   const allowKey = folders.join(",");
-  const videos = useMemo(
-    () => (isActive && view === "video" ? library("video") : []),
-    [isActive, view, vfsVer, allowKey],
-  );
+  const videos = useMediaLibrary("video", isActive && view === "video", allowKey, vfsVer);
   const candidates = [
     "movies",
     "music",

@@ -102,9 +102,8 @@ export function callRemote(r: RemoteKey): boolean {
 export function move(dir: "up" | "down" | "left" | "right") {
   const scope = scopeEl();
   const cur = document.activeElement as HTMLElement | null;
-  const list = focusables(scope);
 
-  if (!cur || cur === document.body || !scope.contains(cur) || !visible(cur)) {
+  if (!cur || cur === document.body || !scope.contains(cur) || cur.offsetParent === null) {
     focusFirst(scope);
     return;
   }
@@ -119,6 +118,18 @@ export function move(dir: "up" | "down" | "left" | "right") {
     if (dir === "up") return;
   }
 
+  // Single-pass geometry measurement (skip getComputedStyle() and second getBoundingClientRect() call)
+  const inOverlay = overlayOpen();
+  const candidates: { el: HTMLElement; rect: DOMRect }[] = [];
+  for (const el of scope.querySelectorAll<HTMLElement>(SEL)) {
+    if (el === cur || el.offsetParent === null) continue;
+    if (el.closest("[data-nofocus],[inert],[hidden]")) continue;
+    if (!inOverlay && dir === "up" && !cur.dataset.nav && el.dataset.nav) continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width < 2 || rect.height < 2) continue;
+    candidates.push({ el, rect });
+  }
+
   // Inside tab content: ArrowUp from top row cleanly returns to the currently active tab pill
   const a = cur.getBoundingClientRect();
   const horizontal = dir === "left" || dir === "right";
@@ -126,11 +137,7 @@ export function move(dir: "up" | "down" | "left" | "right") {
   let best: HTMLElement | null = null;
   let bestScore = Infinity;
 
-  for (const el of list) {
-    if (el === cur) continue;
-    // When moving up toward the header, handle header return explicitly so we land on the ACTIVE tab pill
-    if (!overlayOpen() && dir === "up" && !cur.dataset.nav && el.dataset.nav) continue;
-    const b = el.getBoundingClientRect();
+  for (const { el, rect: b } of candidates) {
     const ac = horizontal ? a.left + a.width / 2 : a.top + a.height / 2;
     const bc = horizontal ? b.left + b.width / 2 : b.top + b.height / 2;
     if ((bc - ac) * sign <= 2) continue;
@@ -149,7 +156,7 @@ export function move(dir: "up" | "down" | "left" | "right") {
   }
 
   // If moving up inside root scope and nothing above in content, lift cleanly to the active tab pill
-  if (!best && !overlayOpen() && dir === "up" && !cur.dataset.nav) {
+  if (!best && !inOverlay && dir === "up" && !cur.dataset.nav) {
     ui.set({ lastInput: "key" });
     focusActiveTab();
     return;
@@ -160,7 +167,7 @@ export function move(dir: "up" | "down" | "left" | "right") {
     best.focus({ preventScroll: true });
     best.scrollIntoView({ block: "nearest", inline: "nearest" });
     // Instant Top-Nav Switching: moving Left/Right in the 7-tab bar switches tab immediately
-    if (horizontal && best.dataset.nav && !overlayOpen()) {
+    if (horizontal && best.dataset.nav && !inOverlay) {
       const targetTab = best.dataset.nav as Tab;
       if (targetTab !== ui.get().tab) {
         go(targetTab, {}, { navSwitch: true });
@@ -415,9 +422,13 @@ export function isNativeEnterActive(el: Element | null = document.activeElement)
 
 export function installNativeRemoteHooks() {
   if (typeof window === "undefined") return () => {};
+  let lastPassthrough: boolean | null = null;
   const syncPassthrough = () => {
+    const next = isNativeEnterActive(document.activeElement);
+    if (next === lastPassthrough) return;
+    lastPassthrough = next;
     try {
-      window.OmniVaultNative?.setNativeEnterPassthrough?.(isNativeEnterActive(document.activeElement));
+      window.OmniVaultNative?.setNativeEnterPassthrough?.(next);
     } catch {
       /* ignore */
     }

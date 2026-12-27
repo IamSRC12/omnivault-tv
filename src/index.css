@@ -90,6 +90,10 @@
   .ov-root[data-native="true"] .f-row {
     transition: none;
   }
+  .ov-root[data-native="true"] .f-row,
+  .ov-root[data-native="true"] .f-card {
+    contain: layout style paint;
+  }
 
   /* TV focus system */
   .f-card {

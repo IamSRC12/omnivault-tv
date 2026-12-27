@@ -398,7 +398,7 @@ export function SendDialog({ ids, onClose }: { ids: string[]; onClose: () => voi
           {sent && <div className="pt-2 text-[0.93rem] text-accent">{pct < 100 ? `Sending to ${sent.split(" ·")[0]}… ${pct}%` : "✓ Delivered · SHA-256 verified"}</div>}
         </div>
         <div className="text-center">
-          <QR value={`http://${isNativeRuntime() ? getDeviceIp() || "127.0.0.1" : "127.0.0.1"}:8080/share/${ids.join("-")}`} size={150} />
+          <QR value={`http://${isNativeRuntime() ? getDeviceIp() || "127.0.0.1" : "127.0.0.1"}:8088/share/${ids.join("-")}`} size={150} />
           <div className="mt-2 text-[0.86rem] text-muted">Scan to download</div>
         </div>
       </div>

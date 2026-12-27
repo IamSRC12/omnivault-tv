@@ -1,6 +1,5 @@
-import { Component, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { Component, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Header, HoldRingHud, RemoteHud, Toasts, VolumeHud } from "@/components/Chrome";
-import { AnalyzerScreen } from "@/components/Analyzer";
 import { PinPad } from "@/components/ui";
 import {
   cancelPendingHold,
@@ -16,23 +15,25 @@ import {
   overlayOpen,
   useRemote,
 } from "@/lib/dpad";
-import { go, TABS, toast, ui } from "@/lib/store";
+import { go, type Tab, toast, ui } from "@/lib/store";
 import { cssVars, theme } from "@/lib/theme";
 import { getPermissions, isNativeRuntime, requestNativePermissions } from "@/lib/native";
-import { ensureCloudMount, get, ingestFiles, loadCloudDir, loadNativeDir, refreshNativeStorage } from "@/lib/vfs";
-import { getCloudDisplayName, OAUTH_META, parseOAuthCallback, saveOAuthToken, type OAuthProvider } from "@/lib/cloud";
+import { ensureCloudMount, get, ingestFiles, loadCloudDir, loadNativeDirAsync, refreshNativeStorage } from "@/lib/vfs";
+import { exchangeOAuthCode, getCloudDisplayName, OAUTH_META, parseOAuthCallback, saveOAuthToken, setOAuthClientId, type OAuthProvider } from "@/lib/cloud";
 import { kindOf } from "@/lib/util";
-import { Viewer } from "@/files/viewers";
 import { JobsPanel } from "@/files/jobs";
-import { VideoPlayer } from "@/media/VideoPlayer";
 import { openItem } from "@/media/engine";
 import Home from "@/tabs/Home";
 import Files from "@/tabs/Files";
 import Media, { MusicBar } from "@/tabs/Media";
-import Transfer from "@/tabs/Transfer";
-import Downloader from "@/tabs/Downloader";
-import Apps, { installApk, InstallerHost, refreshInstalledApps } from "@/tabs/Apps";
-import Settings from "@/tabs/Settings";
+import Apps, { installApk, InstallerHost } from "@/tabs/Apps";
+
+const AnalyzerScreen = lazy(() => import("@/components/Analyzer").then((m) => ({ default: m.AnalyzerScreen })));
+const Viewer = lazy(() => import("@/files/viewers").then((m) => ({ default: m.Viewer })));
+const VideoPlayer = lazy(() => import("@/media/VideoPlayer").then((m) => ({ default: m.VideoPlayer })));
+const Transfer = lazy(() => import("@/tabs/Transfer"));
+const Downloader = lazy(() => import("@/tabs/Downloader"));
+const Settings = lazy(() => import("@/tabs/Settings"));
 
 function AppLock({ onUnlock }: { onUnlock: () => void }) {
   const [fails, setFails] = useState(0);
@@ -126,7 +127,12 @@ export default function App() {
   const { tab, navSwitch, nonce } = ui.use();
   const [locked, setLocked] = useState(!!theme.get().appPin);
   const [dragging, setDragging] = useState(false);
+  const [visitedFiles, setVisitedFiles] = useState(tab === "Files");
   const hidden = useRef(0);
+
+  useEffect(() => {
+    if (tab === "Files" && !visitedFiles) setVisitedFiles(true);
+  }, [tab, visitedFiles]);
 
   // Sync root --ui-scale so html { font-size: calc(min(100vw, 177.7778vh) / 96 * var(--ui-scale)); } updates crisply
   useLayoutEffect(() => {
@@ -188,15 +194,13 @@ export default function App() {
     };
   }, []);
 
-  // Native Fire TV startup: defer slightly so first UI frame paints immediately, then load real storage, apps & dirs
+  // Native Fire TV startup: async storage + dirs (do NOT load installed apps on cold start)
   useEffect(() => {
     if (!isNativeRuntime()) return;
-    const syncAll = () => {
+    const syncAll = async () => {
       try {
         refreshNativeStorage();
-        loadNativeDir("internal");
-        loadNativeDir("downloads");
-        refreshInstalledApps();
+        await Promise.all([loadNativeDirAsync("internal"), loadNativeDirAsync("downloads")]);
       } catch (err) {
         try {
           window.OmniVaultNative?.logError?.(`startup sync error: ${String(err)}`);
@@ -206,7 +210,7 @@ export default function App() {
       }
     };
     const timer = window.setTimeout(() => {
-      syncAll();
+      void syncAll();
       try {
         const p = getPermissions();
         if (p && !p.storage) requestNativePermissions();
@@ -216,7 +220,7 @@ export default function App() {
     }, 60);
     const prevPerm = window.__onPermissionsUpdated;
     window.__onPermissionsUpdated = () => {
-      syncAll();
+      void syncAll();
     };
     return () => {
       window.clearTimeout(timer);
@@ -224,7 +228,7 @@ export default function App() {
     };
   }, []);
 
-  // OAuth 2.0 callback handler (popup postMessage + native loopback bridge)
+  // OAuth 2.0 callback handler (popup postMessage + native PKCE loopback bridge)
   useEffect(() => {
     const completeOAuth = async (provider: OAuthProvider, accessToken?: string, expiresIn?: number, code?: string, error?: string) => {
       const label = OAUTH_META[provider]?.label ?? getCloudDisplayName(provider);
@@ -232,13 +236,19 @@ export default function App() {
         toast(`${label} sign-in cancelled or failed: ${error}`);
         return;
       }
-      if (!accessToken) {
-        if (code) {
-          toast(`${label} returned an authorization code — configure your OAuth app to allow implicit access tokens in this browser-only client.`);
+      if (accessToken) {
+        saveOAuthToken(provider, accessToken, expiresIn);
+      } else if (code) {
+        try {
+          toast(`Completing ${label} sign-in…`);
+          await exchangeOAuthCode(provider, code);
+        } catch (err) {
+          toast(`${label} token exchange failed: ${err instanceof Error ? err.message : String(err)}`);
+          return;
         }
+      } else {
         return;
       }
-      saveOAuthToken(provider, accessToken, expiresIn);
       const mountId = ensureCloudMount({
         cloudProvider: provider,
         cloudId: `oauth:${provider}`,
@@ -297,14 +307,21 @@ export default function App() {
     };
 
     window.addEventListener("message", onMessage);
-    window.__onNativeOAuth = (provider: string, accessToken: string) => {
+    window.__onNativeOAuth = (provider: string, accessToken: string, code?: string) => {
       if (provider === "gdrive" || provider === "onedrive" || provider === "dropbox") {
-        void completeOAuth(provider, accessToken);
+        void completeOAuth(provider, accessToken || undefined, undefined, code || undefined);
       }
+    };
+    window.__onNativeCloudClientId = (provider: string, cid: string) => {
+      if (provider !== "gdrive" && provider !== "onedrive" && provider !== "dropbox") return;
+      setOAuthClientId(provider, cid);
+      toast(`${OAUTH_META[provider].label} Client ID received from phone — click Sign in!`);
+      window.dispatchEvent(new CustomEvent("omnivault-clientid-received", { detail: { provider, clientId: cid } }));
     };
     return () => {
       window.removeEventListener("message", onMessage);
       delete window.__onNativeOAuth;
+      delete window.__onNativeCloudClientId;
     };
   }, []);
 
@@ -342,7 +359,7 @@ export default function App() {
   const padX = `${(t.overscan * 0.96).toFixed(3)}rem`;
   const padY = `${Math.min(t.overscan * 0.54, 4.32).toFixed(3)}rem`;
 
-  const renderTab = (name: (typeof TABS)[number]) => {
+  const renderTab = (name: Tab) => {
     switch (name) {
       case "Home":
         return <Home />;
@@ -381,10 +398,12 @@ export default function App() {
           <div className="pointer-events-none absolute inset-0 bg-canvas" style={{ opacity: t.dim / 100 }} />
         </>
       )}
-      <div
-        className="pointer-events-none absolute inset-0"
-        style={{ background: "radial-gradient(ellipse 65% 38% at 50% 0%, var(--ambient), transparent 72%)" }}
-      />
+      {!isNativeRuntime() && (
+        <div
+          className="pointer-events-none absolute inset-0"
+          style={{ background: "radial-gradient(ellipse 65% 38% at 50% 0%, var(--ambient), transparent 72%)" }}
+        />
+      )}
 
       {/* Crisp native rem 16:9 stage (zero transform: scale() blur) */}
       <div
@@ -399,21 +418,30 @@ export default function App() {
         >
           <Header />
           <main className="relative min-h-0 flex-1">
-            {/* Keep all 7 tabs mounted; inactive tabs use display:none + inert so scroll, selections & trees persist */}
-            {TABS.map((name) => {
-              const active = tab === name;
-              return (
-                <div
-                  key={name}
-                  data-tab-panel={name}
-                  inert={!active || locked}
-                  className="h-full w-full flex-col"
-                  style={{ display: active ? "flex" : "none" }}
-                >
-                  {renderTab(name)}
-                </div>
-              );
-            })}
+            {/* Keep only Home and Files mounted once visited; unmount heavy secondary tabs when inactive */}
+            <div
+              data-tab-panel="Home"
+              inert={tab !== "Home" || locked}
+              className="h-full w-full flex-col"
+              style={{ display: tab === "Home" ? "flex" : "none" }}
+            >
+              <Home />
+            </div>
+            {visitedFiles && (
+              <div
+                data-tab-panel="Files"
+                inert={tab !== "Files" || locked}
+                className="h-full w-full flex-col"
+                style={{ display: tab === "Files" ? "flex" : "none" }}
+              >
+                <Files />
+              </div>
+            )}
+            {tab !== "Home" && tab !== "Files" && (
+              <div data-tab-panel={tab} inert={locked} className="flex h-full w-full flex-col">
+                <Suspense fallback={null}>{renderTab(tab)}</Suspense>
+              </div>
+            )}
           </main>
         </div>
 
@@ -421,9 +449,11 @@ export default function App() {
         <MusicBar />
         <JobsPanel />
         <div id="ov-layer" className="pointer-events-none absolute inset-0 z-30" />
-        <AnalyzerScreen />
-        <Viewer />
-        <VideoPlayer />
+        <Suspense fallback={null}>
+          <AnalyzerScreen />
+          <Viewer />
+          <VideoPlayer />
+        </Suspense>
         <InstallerHost />
         <Toasts />
         {locked && t.appPin && <AppLock onUnlock={() => setLocked(false)} />}

@@ -14,12 +14,14 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.HttpURLConnection;
 import java.net.Inet4Address;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -28,6 +30,7 @@ import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -44,12 +47,14 @@ public class WebConnectServer {
     private static final String TAG = "OmniVaultWebConnect";
     private static final int DEFAULT_PORT = 8088;
     private static final int MAX_HEADER_BYTES = 64 * 1024;
-    private static final long MAX_UPLOAD_BYTES = 512L * 1024L * 1024L;
-    private static final int IO_BUFFER_SIZE = 16 * 1024;
+    private static final long MAX_UPLOAD_BYTES = 2L * 1024L * 1024L * 1024L;
+    private static final long MAX_MULTIPART_BYTES = 64L * 1024L * 1024L;
+    private static final int IO_BUFFER_SIZE = 64 * 1024;
 
     public interface Callback {
         void onFileUploaded(String filename, long size, String absolutePath);
         void onOAuthCallback(String provider, String accessToken, String code);
+        void onCloudClientIdReceived(String provider, String clientId);
         void onServerStopped(String reason);
     }
 
@@ -66,6 +71,13 @@ public class WebConnectServer {
     private volatile String activePin = "";
     private volatile int activePort = DEFAULT_PORT;
     private volatile long idleTimeoutMs = 0L;
+    private final ConcurrentHashMap<String, String[]> streamRegistry = new ConcurrentHashMap<>();
+
+    public String registerCloudStream(String upstreamUrl, String authHeader) {
+        String id = Long.toHexString(System.nanoTime());
+        streamRegistry.put(id, new String[]{upstreamUrl, authHeader == null ? "" : authHeader});
+        return "http://127.0.0.1:" + activePort + "/cloud-stream?id=" + id;
+    }
 
     public WebConnectServer(Context context, Callback callback) {
         this.appContext = context.getApplicationContext();
@@ -304,6 +316,65 @@ public class WebConnectServer {
                 return;
             }
 
+            if ("GET".equals(method) && "/cloud-guide".equals(path)) {
+                touchActivity();
+                String provider = queryParams.get("provider");
+                if (!"gdrive".equals(provider) && !"onedrive".equals(provider) && !"dropbox".equals(provider)) {
+                    provider = "gdrive";
+                }
+                String html = buildCloudGuideHtml(provider, activePort);
+                sendResponse(out, 200, "OK", "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
+                return;
+            }
+
+            if ("POST".equals(method) && "/cloud-client-id".equals(path)) {
+                handleCloudClientId(s.getInetAddress(), in, out, headers);
+                return;
+            }
+
+            if ("GET".equals(method) && "/cloud-stream".equals(path)) {
+                String id = queryParams.get("id");
+                String[] spec = id != null ? streamRegistry.get(id) : null;
+                if (spec == null) {
+                    sendJson(out, 404, "Not Found", "{\"ok\":false}");
+                    return;
+                }
+                touchActivity();
+                HttpURLConnection up = (HttpURLConnection) new URL(spec[0]).openConnection();
+                up.setInstanceFollowRedirects(true);
+                up.setConnectTimeout(15000);
+                up.setReadTimeout(30000);
+                if (!spec[1].isEmpty()) up.setRequestProperty("Authorization", spec[1]);
+                String range = headers.get("range");
+                if (range != null) up.setRequestProperty("Range", range);
+                try {
+                    int code = up.getResponseCode();
+                    String ct = up.getContentType() != null ? up.getContentType() : "application/octet-stream";
+                    String cr = up.getHeaderField("Content-Range");
+                    long cl = up.getContentLengthLong();
+                    StringBuilder hdr = new StringBuilder();
+                    hdr.append("HTTP/1.1 ").append(code).append(code == 206 ? " Partial Content\r\n" : " OK\r\n");
+                    hdr.append("Content-Type: ").append(ct).append("\r\n");
+                    hdr.append("Accept-Ranges: bytes\r\n");
+                    if (cr != null) hdr.append("Content-Range: ").append(cr).append("\r\n");
+                    if (cl >= 0) hdr.append("Content-Length: ").append(cl).append("\r\n");
+                    hdr.append("Connection: close\r\n\r\n");
+                    out.write(hdr.toString().getBytes(StandardCharsets.ISO_8859_1));
+                    InputStream is = (code >= 200 && code < 400) ? up.getInputStream() : up.getErrorStream();
+                    if (is != null) {
+                        try (InputStream stream = is) {
+                            byte[] buf = new byte[65536];
+                            int n;
+                            while ((n = stream.read(buf)) > 0) out.write(buf, 0, n);
+                        }
+                    }
+                    out.flush();
+                } finally {
+                    up.disconnect();
+                }
+                return;
+            }
+
             sendJson(out, 404, "Not Found", "{\"ok\":false,\"error\":\"Not found\"}");
         } catch (Exception e) {
             Log.w(TAG, "Client handling error: " + e.getMessage());
@@ -318,7 +389,7 @@ public class WebConnectServer {
     ) throws Exception {
         long contentLength = parseContentLength(headers.get("content-length"));
         if (contentLength > MAX_UPLOAD_BYTES) {
-            sendJson(out, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"File exceeds 512 MB limit\"}");
+            sendJson(out, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"File exceeds 2 GB limit\"}");
             return;
         }
         String contentType = headers.get("content-type");
@@ -393,7 +464,11 @@ public class WebConnectServer {
             long contentLength,
             String headerPin
     ) throws Exception {
-        byte[] body = readExactBytes(in, contentLength, MAX_UPLOAD_BYTES);
+        if (contentLength > MAX_MULTIPART_BYTES) {
+            sendJson(out, 413, "Payload Too Large", "{\"ok\":false,\"error\":\"Use the OmniVault upload page for files over 64 MB (up to 2 GB)\"}");
+            return;
+        }
+        byte[] body = readExactBytes(in, contentLength, MAX_MULTIPART_BYTES);
         byte[] boundaryBytes = ("--" + boundary).getBytes(StandardCharsets.ISO_8859_1);
 
         String formPin = headerPin;
@@ -836,7 +911,7 @@ public class WebConnectServer {
                 + "<span style='color:#5BD18A;font-weight:700;font-size:13px'>&#10003; Connected to OmniVault TV</span>"
                 + "<a href='#' id='disconnect' style='color:#A5ADBE;font-size:12px;text-decoration:none'>Disconnect</a>"
                 + "</div>"
-                + "<div class='drop' id='drop'><strong>Choose or drop files</strong><span>Videos, APKs, subtitles, ZIPs, PDFs &mdash; up to 512 MB each</span>"
+                + "<div class='drop' id='drop'><strong>Choose or drop files</strong><span>Videos, APKs, subtitles, ZIPs, PDFs &mdash; up to 2 GB each</span>"
                 + "<input id='file' type='file' multiple hidden></div>"
                 + "<button id='send' disabled>Upload to TV</button>"
                 + "<div class='bar' id='bar'><div class='fill' id='fill'></div></div>"
@@ -908,6 +983,168 @@ public class WebConnectServer {
                 + ".then(function(r){if(r.ok){h.textContent='Signed in!';p.textContent='Returning to OmniVault\\u2026';setTimeout(function(){window.close();},900);}else{h.textContent='Sign-in failed';p.textContent='Server rejected callback.';}})"
                 + ".catch(function(){h.textContent='Connection lost';p.textContent='Return to OmniVault and retry.';});"
                 + "})();"
+                + "</script></body></html>";
+    }
+
+    private void handleCloudClientId(
+            InetAddress remoteAddr,
+            BufferedInputStream in,
+            BufferedOutputStream out,
+            Map<String, String> headers
+    ) throws Exception {
+        if (remoteAddr == null || !(remoteAddr.isLoopbackAddress() || remoteAddr.isSiteLocalAddress())) {
+            sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"LAN only\"}");
+            return;
+        }
+        long len = parseContentLength(headers.get("content-length"));
+        if (len <= 0 || len > 16 * 1024) {
+            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid payload\"}");
+            return;
+        }
+        byte[] body = readExactBytes(in, len, 16 * 1024);
+        JSONObject json = new JSONObject(new String(body, StandardCharsets.UTF_8));
+        String provider = json.optString("provider", "").trim();
+        String clientId = json.optString("clientId", "").trim();
+        if ((!"gdrive".equals(provider) && !"onedrive".equals(provider) && !"dropbox".equals(provider)) || clientId.isEmpty()) {
+            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Missing provider or Client ID\"}");
+            return;
+        }
+        touchActivity();
+        if (callback != null) {
+            callback.onCloudClientIdReceived(provider, clientId);
+        }
+        sendJson(out, 200, "OK", "{\"ok\":true}");
+    }
+
+    private static String buildCloudPrompt(String provider, int port) {
+        String redirect = "http://127.0.0.1:" + port + "/oauth-callback?oauth_provider=" + provider;
+        if ("onedrive".equals(provider)) {
+            return "Act as a patient, friendly tech helper. Assume I know NOTHING about technology, coding, APIs, or developer websites. Explain everything in plain, simple everyday English with zero jargon.\n\n"
+                    + "Help me get a FREE Microsoft OneDrive Client ID so I can connect my OneDrive to my TV app (OmniVault TV).\n\n"
+                    + "Exact technical settings I need (just tell me where to click and what to type):\n"
+                    + "- Website: https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade (100% FREE, no credit card needed)\n"
+                    + "- App name: OmniVault TV (do NOT include Microsoft or OneDrive in the name)\n"
+                    + "- Supported account types: Accounts in any organizational directory and personal Microsoft accounts\n"
+                    + "- Redirect URI platform: Mobile and desktop applications (or Single-page application)\n"
+                    + "- Redirect URI (exact): " + redirect + "\n"
+                    + "- Under Authentication: turn ON 'Allow public client flows' (Yes)\n"
+                    + "- Under API permissions -> Microsoft Graph -> Delegated: add Files.Read and offline_access\n\n"
+                    + "Rules:\n"
+                    + "1. Give ONLY ONE tiny step at a time (1-2 sentences max).\n"
+                    + "2. Tell me the exact button or menu text to tap/click.\n"
+                    + "3. Wait for me to reply 'done' before giving the next step.\n"
+                    + "4. At the end, show me how to copy my Application (client) ID.\n\n"
+                    + "Start with Step 1 now.";
+        }
+        if ("dropbox".equals(provider)) {
+            return "Act as a patient, friendly tech helper. Assume I know NOTHING about technology, coding, APIs, or developer websites. Explain everything in plain, simple everyday English with zero jargon.\n\n"
+                    + "Help me get a FREE Dropbox App Key (Client ID) so I can connect my Dropbox to my TV app (OmniVault TV).\n\n"
+                    + "Exact technical settings I need (just tell me where to click and what to type):\n"
+                    + "- Website: https://www.dropbox.com/developers/apps (100% FREE, no credit card needed)\n"
+                    + "- API: Scoped access -> Full Dropbox\n"
+                    + "- Permissions tab: check files.metadata.read and files.content.read, then click Submit\n"
+                    + "- Settings tab -> OAuth 2 -> Redirect URIs: add " + redirect + " and click Add\n\n"
+                    + "Rules:\n"
+                    + "1. Give ONLY ONE tiny step at a time (1-2 sentences max).\n"
+                    + "2. Tell me the exact button or menu text to tap/click.\n"
+                    + "3. Wait for me to reply 'done' before giving the next step.\n"
+                    + "4. At the end, show me how to copy my App key (Client ID).\n\n"
+                    + "Start with Step 1 now.";
+        }
+        return "Act as a patient, friendly tech helper. Assume I know NOTHING about technology, coding, APIs, or developer websites. Explain everything in plain, simple everyday English with zero jargon.\n\n"
+                + "Help me get a FREE Google Drive OAuth Client ID so I can connect my Google Drive to my TV app (OmniVault TV).\n\n"
+                + "Exact technical settings I need (just tell me where to click and what to type):\n"
+                + "- Website: https://console.cloud.google.com/\n"
+                + "- Enable: Google Drive API\n"
+                + "- OAuth consent screen: External -> Testing mode (100% FREE, no credit card or billing) -> add my Gmail under Test users\n"
+                + "- Credentials: Create OAuth client ID -> Web application\n"
+                + "- Authorized redirect URI (exact): " + redirect + "\n\n"
+                + "Rules:\n"
+                + "1. Give ONLY ONE tiny step at a time (1-2 sentences max).\n"
+                + "2. Tell me the exact button or menu text to tap/click.\n"
+                + "3. Wait for me to reply 'done' before giving the next step.\n"
+                + "4. At the end, show me how to copy my Client ID (ends with .apps.googleusercontent.com).\n\n"
+                + "Start with Step 1 now.";
+    }
+
+    private static String buildCloudGuideHtml(String provider, int port) {
+        String label = "onedrive".equals(provider) ? "OneDrive" : "dropbox".equals(provider) ? "Dropbox" : "Google Drive";
+        String promptJson = JSONObject.quote(buildCloudPrompt(provider, port));
+        String providerJson = JSONObject.quote(provider);
+        return "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<title>OmniVault TV - " + label + " Sign-In Helper</title>"
+                + "<style>"
+                + "body{margin:0;background:#090A0D;color:#F4F6FA;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;padding:20px;line-height:1.5}"
+                + ".wrap{max-width:480px;margin:0 auto}"
+                + ".card{background:#12141B;border:1px solid #262A36;border-radius:18px;padding:20px;margin-bottom:16px}"
+                + "h1{margin:0 0 6px;font-size:21px;color:#E5A952}h2{margin:0 0 10px;font-size:15px;color:#fff}"
+                + "p.sub{margin:0 0 14px;font-size:13px;color:#A5ADBE}"
+                + "ol{margin:0 0 16px;padding-left:20px;font-size:15px}ol li{margin:8px 0}"
+                + ".btn{display:block;width:100%;border:0;border-radius:14px;padding:15px;font-size:16px;font-weight:700;cursor:pointer;text-align:center;text-decoration:none;box-sizing:border-box}"
+                + ".primary{background:#E5A952;color:#0A0B0E}.ok{background:#22C55E;color:#06210F}"
+                + ".row{display:flex;gap:10px;margin-top:10px}.ghost{background:#1E222E;color:#F4F6FA;border:1px solid #303647;font-size:14px;padding:11px}"
+                + "input{width:100%;box-sizing:border-box;background:#090A0D;color:#fff;border:1px solid #303647;border-radius:12px;padding:12px;font-size:14px;margin:8px 0 10px;font-family:ui-monospace,monospace}"
+                + ".msg{font-size:13px;color:#A5ADBE;margin-top:8px;min-height:18px}"
+                + "details summary{font-size:13px;color:#A5ADBE;cursor:pointer;margin-top:12px}"
+                + "pre{white-space:pre-wrap;font-size:12px;background:#090A0D;border:1px solid #262A36;border-radius:10px;padding:12px;color:#CBD5E1;max-height:220px;overflow:auto}"
+                + "</style></head><body><div class='wrap'>"
+                + "<div class='card'>"
+                + "<h1>" + label + " Easy Sign-In</h1>"
+                + "<p class='sub'>Free setup guided step-by-step by ChatGPT or Gemini &mdash; no tech skills needed.</p>"
+                + "<ol>"
+                + "<li>Tap <b>Copy Prompt for Sign In</b> below.</li>"
+                + "<li>Open an AI chatbot like <b>ChatGPT</b> or <b>Gemini</b>.</li>"
+                + "<li><b>Paste</b> the prompt and send it.</li>"
+                + "<li><b>Follow its step-by-step instructions</b> until you get your Client ID.</li>"
+                + "</ol>"
+                + "<button id='copyBtn' class='btn primary' type='button'>Copy Prompt for Sign In</button>"
+                + "<div class='row'>"
+                + "<a class='btn ghost' href='https://chatgpt.com/' target='_blank' rel='noopener'>Open ChatGPT</a>"
+                + "<a class='btn ghost' href='https://gemini.google.com/' target='_blank' rel='noopener'>Open Gemini</a>"
+                + "</div>"
+                + "<details><summary>View prompt text</summary><pre id='promptPreview'></pre></details>"
+                + "</div>"
+                + "<div class='card'>"
+                + "<h2>Step 5: Send Client ID to Your TV</h2>"
+                + "<p class='sub'>Once ChatGPT or Gemini gives you your Client ID, paste it here to send straight to OmniVault TV:</p>"
+                + "<input id='cid' type='text' placeholder='Paste your " + label + " Client ID here' autocomplete='off' spellcheck='false'>"
+                + "<button id='sendBtn' class='btn primary' type='button'>Send Client ID to TV</button>"
+                + "<div id='status' class='msg'></div>"
+                + "</div></div>"
+                + "<script>"
+                + "var PROMPT=" + promptJson + ";"
+                + "var PROVIDER=" + providerJson + ";"
+                + "document.getElementById('promptPreview').textContent=PROMPT;"
+                + "function copyText(t){"
+                + " if(navigator.clipboard&&window.isSecureContext){return navigator.clipboard.writeText(t);}"
+                + " return new Promise(function(res,rej){"
+                + " var ta=document.createElement('textarea');ta.value=t;ta.style.position='fixed';ta.style.opacity='0';"
+                + " document.body.appendChild(ta);ta.focus();ta.select();ta.setSelectionRange(0,t.length);"
+                + " var ok=false;try{ok=document.execCommand('copy');}catch(e){}"
+                + " document.body.removeChild(ta);ok?res():rej(new Error('copy failed'));"
+                + " });"
+                + "}"
+                + "var copyBtn=document.getElementById('copyBtn');"
+                + "copyBtn.onclick=function(){"
+                + " copyText(PROMPT).then(function(){"
+                + " copyBtn.textContent='Copied! Now open ChatGPT or Gemini';"
+                + " copyBtn.className='btn ok';"
+                + " setTimeout(function(){copyBtn.textContent='Copy Prompt for Sign In';copyBtn.className='btn primary';},3500);"
+                + " }).catch(function(){alert('Tap View prompt text below and copy manually.');});"
+                + "};"
+                + "document.getElementById('sendBtn').onclick=function(){"
+                + " var v=(document.getElementById('cid').value||'').trim();"
+                + " var st=document.getElementById('status');"
+                + " if(!v){st.textContent='Paste your Client ID first.';return;}"
+                + " st.textContent='Sending to TV...';"
+                + " fetch('/cloud-client-id',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:PROVIDER,clientId:v})})"
+                + " .then(function(r){return r.json();})"
+                + " .then(function(d){"
+                + " if(d&&d.ok){st.style.color='#4ADE80';st.textContent='Sent! Look at your TV screen and tap Sign In.';}"
+                + " else{st.style.color='#F87171';st.textContent='TV rejected it: '+(d&&d.error||'error');}"
+                + " }).catch(function(){st.style.color='#F87171';st.textContent='Could not reach TV. Make sure phone & TV are on the same Wi-Fi.';});"
+                + "};"
                 + "</script></body></html>";
     }
 }

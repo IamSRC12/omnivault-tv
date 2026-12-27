@@ -38,9 +38,10 @@ if (-not (Test-Path $Keystore)) {
     if ($LASTEXITCODE -ne 0) { throw "keytool failed" }
 }
 
-Write-Host "[1/6] Staging dist/index.html into android assets..."
+Write-Host "[1/6] Staging dist/* into android assets..."
+if (Test-Path $AssetsDir) { Remove-Item -Recurse -Force $AssetsDir }
 New-Item -ItemType Directory -Force -Path $AssetsDir | Out-Null
-Copy-Item -Force $DistHtml (Join-Path $AssetsDir "index.html")
+Copy-Item -Recurse -Force (Join-Path $RepoRoot "dist\*") $AssetsDir
 
 Write-Host "[2/6] Cleaning manual build directory..."
 if (Test-Path $BuildDir) { Remove-Item -Recurse -Force $BuildDir }
@@ -88,6 +89,20 @@ $UnalignedApk = Join-Path $BuildDir "unaligned.apk"
 Copy-Item -Force $BaseApk $UnalignedApk
 $zip = [System.IO.Compression.ZipFile]::Open($UnalignedApk, [System.IO.Compression.ZipArchiveMode]::Update)
 try {
+    # Normalize any Windows backslash asset paths from aapt2 so Android AssetManager.open() finds split chunks
+    $badEntries = @($zip.Entries | Where-Object { $_.FullName -like "*\*" })
+    foreach ($entry in $badEntries) {
+        $fixedName = $entry.FullName -replace '\\', '/'
+        $ms = New-Object System.IO.MemoryStream
+        $src = $entry.Open()
+        try { $src.CopyTo($ms) } finally { $src.Dispose() }
+        $bytes = $ms.ToArray()
+        $ms.Dispose()
+        $entry.Delete()
+        $newEntry = $zip.CreateEntry($fixedName, [System.IO.Compression.CompressionLevel]::Optimal)
+        $dst = $newEntry.Open()
+        try { $dst.Write($bytes, 0, $bytes.Length) } finally { $dst.Dispose() }
+    }
     $dexPath = Join-Path $DexDir "classes.dex"
     [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $dexPath, "classes.dex", [System.IO.Compression.CompressionLevel]::Optimal) | Out-Null
 } finally {
