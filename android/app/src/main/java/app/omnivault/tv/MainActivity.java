@@ -100,6 +100,7 @@ public class MainActivity extends Activity {
     private WebChromeClient.CustomViewCallback customViewCallback;
     private ValueCallback<Uri[]> filePathCallback;
     private WebConnectServer webConnectServer;
+    private FtpServer ftpServer;
     private long lastRootBackMs = 0L;
     private final Handler centerHandler = new Handler(Looper.getMainLooper());
     private volatile boolean nativeEnterPassthrough = false;
@@ -704,6 +705,56 @@ public class MainActivity extends Activity {
         public void stopWebConnect() {
             if (webConnectServer != null) {
                 webConnectServer.stop();
+            }
+        }
+
+        @JavascriptInterface
+        public String startFtpServer(int port, String username, String password, boolean anonymous) {
+            if (ftpServer == null) {
+                ftpServer = new FtpServer(new FtpServer.Callback() {
+                    @Override
+                    public void onFileUploaded(String filename, long size, String absolutePath) {
+                        notifyNativeUpload(filename, size, absolutePath);
+                        runOnUiThread(() -> Toast.makeText(MainActivity.this, "FTP received " + filename, Toast.LENGTH_SHORT).show());
+                    }
+
+                    @Override
+                    public void onFtpEvent(String message) {
+                        runOnUiThread(() -> {
+                            if (webView != null) {
+                                webView.evaluateJavascript(
+                                        "window.__onFtpEvent && window.__onFtpEvent(" + JSONObject.quote(message) + ");",
+                                        null
+                                );
+                            }
+                        });
+                    }
+                });
+            }
+            return ftpServer.start(port > 0 ? port : 2121, username, password, anonymous);
+        }
+
+        @JavascriptInterface
+        public void stopFtpServer() {
+            if (ftpServer != null) {
+                ftpServer.stop();
+            }
+        }
+
+        @JavascriptInterface
+        public String getFtpStatus() {
+            try {
+                JSONObject o = new JSONObject();
+                boolean running = ftpServer != null && ftpServer.isRunning();
+                int port = ftpServer != null ? ftpServer.getPort() : 2121;
+                o.put("running", running);
+                o.put("port", port);
+                o.put("clients", ftpServer != null ? ftpServer.getActiveClients() : 0);
+                o.put("url", running ? "ftp://" + WebConnectServer.detectLocalIpAddress() + ":" + port : "");
+                o.put("ip", WebConnectServer.detectLocalIpAddress());
+                return o.toString();
+            } catch (Exception e) {
+                return "{}";
             }
         }
 
@@ -1704,6 +1755,10 @@ public class MainActivity extends Activity {
         if (webConnectServer != null) {
             webConnectServer.stop();
             webConnectServer = null;
+        }
+        if (ftpServer != null) {
+            ftpServer.stop();
+            ftpServer = null;
         }
         if (filePathCallback != null) {
             filePathCallback.onReceiveValue(null);

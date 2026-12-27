@@ -100,6 +100,13 @@ async function downloadCloudToDevice(n: VNode) {
           (reqId) => window.OmniVaultNative!.downloadCloudToDisk!(reqId, jobId, target.url, JSON.stringify(target.headers), n.name),
           { path: "", name: n.name, size: 0 },
         );
+        if (res.path) {
+          vfs.update(n.id, {
+            realPath: res.path,
+            size: res.size || n.size,
+            ...(/\.zip$/i.test(n.name) ? { archive: true } : {}),
+          });
+        }
         await vfs.loadNativeDirAsync("downloads");
         toast(`Saved ${res.name || n.name} to /Download`);
       } finally {
@@ -498,7 +505,7 @@ export default function Files() {
       return void focusRow(pane);
     }
     if (/\.\d{3}$/.test(n.name)) return setDlg({ t: "extract", ids: [n.id] });
-    if (!n.blob && n.cloudProvider && n.cloudId) {
+    if (!n.blob && !n.realPath && n.cloudProvider && n.cloudId) {
       const label = getCloudDisplayName(n.cloudProvider);
       const fk = kindOf(n.name);
       // Instant video/audio streaming via direct CDN URL or WebConnectServer /cloud-stream proxy
@@ -520,7 +527,7 @@ export default function Files() {
       }
       void downloadCloudToDevice(n).then(() => {
         const freshNode = vfs.get(n.id);
-        if (freshNode?.blob) {
+        if (freshNode?.blob || freshNode?.realPath) {
           if (freshNode.archive) {
             setDir(pane, n.id);
             focusRow(pane);
@@ -607,7 +614,7 @@ export default function Files() {
       const n = vfs.get(row)!;
       if (n.dir) return void setDlg({ t: "props", ids: [row] });
       const sib = listing(n.parent!).filter((x) => !x.dir).map((x) => x.id);
-      if (!n.blob && n.cloudProvider && n.cloudId) {
+      if (!n.blob && !n.realPath && n.cloudProvider && n.cloudId) {
         const label = getCloudDisplayName(n.cloudProvider);
         toast(`Fetching ${n.name} from ${label}…`);
         void vfs

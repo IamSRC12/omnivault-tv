@@ -15,6 +15,7 @@ interface ImportMeta {
 interface Window {
   __OMNIVAULT_NATIVE__?: boolean;
   __onNativeUpload?: (name: string, size: number, path?: string) => void;
+  __onFtpEvent?: (message: string) => void;
   __onNativeOAuth?: (provider: string, accountId: string, accessToken: string, code?: string) => void;
   __onNativeCloudClientId?: (provider: string, clientId: string, clientSecret?: string, label?: string) => void;
   __onNativeDownload?: (name: string, size: number, url: string) => void;
@@ -54,6 +55,9 @@ interface Window {
     installApk: (path: string) => boolean;
     startWebConnect: (pin: string, port: number, idleSec: number) => string;
     stopWebConnect: () => void;
+    startFtpServer?: (port: number, username: string, password: string, anonymous: boolean) => string;
+    stopFtpServer?: () => void;
+    getFtpStatus?: () => string;
     getCloudGuideUrl?: (provider: string) => string;
     openBrowser: (url: string) => void;
     openAuthUrl: (url: string) => void;

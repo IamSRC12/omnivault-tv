@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Cloud, Copy, ExternalLink, FolderOpen, Globe, LogOut, Network, PackagePlus, Plus, RefreshCw, ShieldCheck, Trash2, Upload, Wifi } from "lucide-react";
-import { Btn, Ltr, Modal, PinPad, QR, Seg, Toggle } from "@/components/ui";
+import { Check, Cloud, Copy, ExternalLink, FolderOpen, Globe, LogOut, Network, PackagePlus, Plus, RefreshCw, Server, ShieldCheck, Trash2, Upload, Wifi } from "lucide-react";
+import { Btn, Ltr, Modal, QR, Seg, Toggle } from "@/components/ui";
 import { createStore, go, toast, ui } from "@/lib/store";
 import { nativeInstallApk } from "@/lib/native";
 import { openItem } from "@/media/engine";
@@ -9,6 +9,7 @@ import { add, ensureCloudMount, findOrCreateNativeNode, get as getNode, ingestFi
 import {
   cloudStore,
   connectWebDav,
+  getAccount,
   getOAuthClientId,
   getOAuthClientSource,
   getOAuthRedirectUri,
@@ -68,8 +69,6 @@ interface ReceivedItem {
 
 function WebConnect() {
   const s = xfer.use();
-  const [auth, setAuth] = useState(false);
-  const [err, setErr] = useState("");
   const [up, setUp] = useState<ReceivedItem[]>([]);
   const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
@@ -141,12 +140,10 @@ function WebConnect() {
         }
       }
       xfer.set({ server: true, serverUrl: startedUrl, idle: s.autoStop, pin: newPin });
-      setAuth(false);
       setUp([]);
     } else {
       nativeBridge?.stopWebConnect?.();
       xfer.set({ server: false, serverUrl: "" });
-      setAuth(false);
     }
   };
 
@@ -161,8 +158,6 @@ function WebConnect() {
       }
     }
     xfer.set({ pin: p, idle: s.autoStop });
-    setAuth(false);
-    setErr("");
     toast(`New Web Connect PIN: ${p}`);
   };
 
@@ -228,70 +223,61 @@ function WebConnect() {
         <Seg label="Idle auto-stop" value={s.autoStop} options={[[300, "5m"], [900, "15m"], [1800, "30m"]]} onChange={(v) => xfer.set({ autoStop: v, idle: v })} />
       </div>
       <div className="card flex min-h-0 flex-col overflow-hidden" dir="ltr">
-        <div className="flex items-center gap-2 border-b border-line px-4 py-2 text-[0.86rem] text-muted">
-          <Globe size={13} /> <span className="mono">{hasRealServer ? url : previewUrl}</span>
-          <span className="ms-auto">{hasRealServer ? "Phone upload preview" : "Live preview mode (laptop)"}</span>
+        <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-2.5">
+          <div className="flex items-center gap-2 text-[0.9rem] font-semibold text-ink">
+            <FolderOpen size={15} className="text-accent" />
+            <span>Received Files{up.length ? ` (${up.length})` : ""}</span>
+          </div>
+          <Btn sm onClick={() => go("Files", { dir: "downloads" })}>
+            <FolderOpen size={12} /> Open Download
+          </Btn>
         </div>
-        <div className="flex min-h-0 flex-1 flex-col items-center justify-center p-4">
-          {!s.server ? (
-            <div className="text-center text-muted">
-              <div>Server is stopped</div>
-              <div className="mt-1 text-[0.82rem]">Toggle “Local HTTP server” on the left to {hasRealServer ? "listen on port 8088" : "try the local dropzone"}.</div>
+        <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
+          {up.length > 0 ? (
+            <div className="min-h-0 flex-1 space-y-2 overflow-auto pr-1">
+              {up.map((item, i) => {
+                const isApk = /\.(apk|apks|xapk)$/i.test(item.name);
+                return (
+                  <div key={`${item.id}-${i}`} className="flex items-center gap-3 rounded-xl bg-fill/50 px-3.5 py-2.5">
+                    <span className="min-w-0 flex-1 truncate text-[0.92rem] font-semibold text-ink">{item.name}</span>
+                    <span className="mono shrink-0 pe-1 text-[0.8rem] text-muted">{fmtSize(item.size)}</span>
+                    {isApk && (
+                      <Btn sm kind="primary" onClick={() => installReceived(item)}>
+                        <PackagePlus size={12} /> Install
+                      </Btn>
+                    )}
+                    <Btn sm onClick={() => openReceived(item)}>
+                      <FolderOpen size={12} /> Open
+                    </Btn>
+                  </div>
+                );
+              })}
             </div>
-          ) : !auth ? (
-            <>
-              <div className="mb-2 text-[1rem] font-bold">Enter the PIN shown on {hasRealServer ? "your TV" : "the left"}</div>
-              <div className="origin-top scale-[.82] -mb-12">
-                <PinPad auto={false} error={err} onSubmit={(p) => { if (p === xfer.get().pin) { setAuth(true); setErr(""); } else setErr("Incorrect PIN"); }} />
-              </div>
-            </>
           ) : (
+            <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center text-[0.9rem] text-muted">
+              <Upload size={28} className="opacity-50" />
+              <div className="font-semibold text-ink2">No files received yet</div>
+              <div className="max-w-sm text-[0.82rem]">
+                {s.server
+                  ? "Scan the QR code on your phone to send videos, PDFs, or APKs (up to 2 GB each). They’ll appear here with Install & Open buttons."
+                  : "Turn on Local HTTP server on the left to start receiving files from your phone or laptop."}
+              </div>
+            </div>
+          )}
+          {!hasRealServer && (
             <>
               <button
                 onClick={() => input.current?.click()}
                 onDragOver={(e) => { e.preventDefault(); e.stopPropagation(); setOver(true); }}
                 onDragLeave={() => setOver(false)}
                 onDrop={(e) => { e.preventDefault(); e.stopPropagation(); setOver(false); receive(e.dataTransfer.files); }}
-                className={`f-row flex w-full flex-1 flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed ${over ? "border-accent" : "border-line"}`}
+                className={`f-row flex h-24 w-full shrink-0 items-center justify-center gap-2 rounded-2xl border-2 border-dashed text-[0.88rem] ${over ? "border-accent" : "border-line"}`}
               >
-                <Upload size={32} />
-                <span className="text-[1.07rem] font-bold">Drop files here to import into Download</span>
-                <span className="text-[0.86rem] text-muted">{hasRealServer ? "Up to 2 GB per file — or scan the QR on your phone" : "or click to browse local files"}</span>
+                <Upload size={18} />
+                <span>Drop local files here to test Receive list</span>
               </button>
               <input ref={input} type="file" multiple hidden onChange={(e) => e.target.files && receive(e.target.files)} />
             </>
-          )}
-          {up.length > 0 && (
-            <div className="mt-3 w-full space-y-1.5 border-t border-line pt-2.5">
-              <div className="flex items-center justify-between text-[0.78rem] font-semibold uppercase tracking-wider text-muted">
-                <span>Received ({up.length})</span>
-                <Btn sm onClick={() => go("Files", { dir: "downloads" })}><FolderOpen size={12} /> Open Download</Btn>
-              </div>
-              <div className="max-h-36 space-y-1 overflow-auto">
-                {up.map((item, i) => {
-                  const isApk = /\.(apk|apks|xapk)$/i.test(item.name);
-                  return (
-                    <div key={`${item.id}-${i}`} className="flex items-center gap-2 rounded-xl bg-fill/50 px-3 py-1.5">
-                      <span className="min-w-0 flex-1 truncate text-[0.88rem] font-semibold text-ink">{item.name}</span>
-                      <span className="mono shrink-0 text-[0.78rem] text-muted">{fmtSize(item.size)}</span>
-                      {isApk && (
-                        <Btn sm kind="primary" onClick={() => installReceived(item)}>
-                          <PackagePlus size={12} /> Install
-                        </Btn>
-                      )}
-                      <Btn sm onClick={() => openReceived(item)}>
-                        <FolderOpen size={12} /> Open
-                      </Btn>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
-          {up.length === 0 && hasRealServer && (
-            <div className="mt-2 flex w-full justify-end">
-              <Btn sm onClick={() => go("Files", { dir: "downloads" })}><FolderOpen size={12} /> Browse Received Files</Btn>
-            </div>
           )}
         </div>
       </div>
@@ -471,14 +457,15 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
         setBusy(false);
         try {
           await pollOneDriveDeviceLogin(acct.clientId, dc.device_code, dc.interval, ac.signal, acct.id);
+          const fresh = getAccount(acct.id) ?? acct;
           const mountId = ensureCloudMount({
             cloudProvider: "onedrive",
-            cloudId: acct.id,
-            name: `OneDrive · ${acct.email || acct.label}`,
+            cloudId: fresh.id,
+            name: `OneDrive · ${fresh.email || fresh.label}`,
             rootPath: "root",
           });
-          toast(`${acct.label} connected!`);
-          window.dispatchEvent(new CustomEvent("omnivault-oauth-done", { detail: { provider: "onedrive", accountId: acct.id, mountId } }));
+          toast(`${fresh.email || fresh.label} connected!`);
+          window.dispatchEvent(new CustomEvent("omnivault-oauth-done", { detail: { provider: "onedrive", accountId: fresh.id, mountId } }));
           onClose();
         } catch (pollErr) {
           if (!ac.signal.aborted) {
@@ -611,12 +598,12 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
         )}
 
         {launchState && launchState.mode === "native" && (
-          <div className="flex items-center gap-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3">
-            <QR value={launchState.url} size={110} />
-            <div className="text-[0.84rem] text-ink2">
-              <div className="font-semibold text-emerald-300">Loopback Sign-In Bridge Active</div>
-              <div className="mt-1">
-                Opened securely outside the WebView to avoid Google’s <span className="mono">disallowed_useragent</span> block. Complete sign-in in the browser or scan the QR code on your phone.
+          <div className="flex items-center gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-3 text-[0.84rem] text-ink2">
+            <RefreshCw size={16} className="shrink-0 animate-spin text-emerald-300" />
+            <div>
+              <div className="font-semibold text-emerald-300">Loopback Sign-In Bridge Active (127.0.0.1:8088)</div>
+              <div className="mt-0.5">
+                Opened securely outside the WebView to avoid Google’s <span className="mono">disallowed_useragent</span> block. Complete sign-in in the browser window on your TV — OmniVault will return automatically.
               </div>
             </div>
           </div>
@@ -673,8 +660,17 @@ function LanCloud() {
       if (d?.provider) setOpenProviders((p) => ({ ...p, [d.provider]: true }));
       if (d?.accountId) setOpenAccountId(d.accountId);
     };
+    const onAdded = (e: Event) => {
+      const d = (e as CustomEvent<{ provider: OAuthProvider; account: CloudAccount }>).detail;
+      if (d?.provider) setOpenProviders((p) => ({ ...p, [d.provider]: true }));
+      if (d?.account?.id) setOpenAccountId(d.account.id);
+    };
     window.addEventListener("omnivault-oauth-done", onDone);
-    return () => window.removeEventListener("omnivault-oauth-done", onDone);
+    window.addEventListener("omnivault-clientid-received", onAdded);
+    return () => {
+      window.removeEventListener("omnivault-oauth-done", onDone);
+      window.removeEventListener("omnivault-clientid-received", onAdded);
+    };
   }, []);
 
   const toggleExpandAccount = async (acct: CloudAccount) => {
@@ -881,10 +877,178 @@ function LanCloud() {
   );
 }
 
+const ftpState = createStore({
+  running: false,
+  url: "",
+  port: 2121,
+  username: "tv",
+  password: "",
+  anonymous: true,
+  clients: 0,
+  logs: [] as string[],
+});
+
+function FtpServerPanel() {
+  const s = ftpState.use();
+  const [copied, setCopied] = useState(false);
+  const bridge = getNativeBridge();
+  const hasRealFtp = Boolean(bridge?.startFtpServer);
+  const displayUrl = s.url || `ftp://${getLanIp()}:${s.port}`;
+
+  useEffect(() => {
+    const sync = () => {
+      try {
+        const raw = bridge?.getFtpStatus?.();
+        if (!raw) return;
+        const st = JSON.parse(raw) as { running?: boolean; port?: number; clients?: number; url?: string };
+        ftpState.set({
+          running: Boolean(st.running),
+          port: st.port || ftpState.get().port,
+          clients: st.clients || 0,
+          url: st.url || "",
+        });
+      } catch {
+        /* ignore */
+      }
+    };
+    sync();
+    window.__onFtpEvent = (message: string) => {
+      ftpState.set((st) => ({ logs: [message, ...st.logs].slice(0, 12) }));
+      sync();
+    };
+    const timer = window.setInterval(() => { if (ftpState.get().running) sync(); }, 3000);
+    return () => {
+      window.clearInterval(timer);
+      delete window.__onFtpEvent;
+    };
+  }, [bridge]);
+
+  const toggle = (on: boolean) => {
+    if (on) {
+      if (hasRealFtp) {
+        const url = bridge!.startFtpServer!(s.port, s.username, s.password, s.anonymous);
+        if (!url) {
+          toast("Failed to start FTP server");
+          return;
+        }
+        ftpState.set({ running: true, url, logs: [`Started ${url}`, ...s.logs].slice(0, 12) });
+        toast(`FTP server live at ${url}`);
+      } else {
+        const url = `ftp://127.0.0.1:${s.port}`;
+        ftpState.set({ running: true, url, logs: [`Preview started ${url} (real FTP runs on APK)`, ...s.logs].slice(0, 12) });
+        toast("FTP preview mode (real server runs inside APK)");
+      }
+    } else {
+      bridge?.stopFtpServer?.();
+      ftpState.set({ running: false, url: "", clients: 0, logs: ["FTP server stopped", ...s.logs].slice(0, 12) });
+      toast("FTP server stopped");
+    }
+  };
+
+  const copyUrl = () => {
+    void navigator.clipboard?.writeText(displayUrl).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    });
+  };
+
+  return (
+    <div className="grid min-h-0 flex-1 grid-cols-[1fr_1.1fr] gap-5">
+      <div className="card flex flex-col p-6">
+        <Toggle
+          label="Embedded FTP server"
+          desc={hasRealFtp ? "Passive FTP over Wi-Fi (read/write /storage/emulated/0)" : "Laptop preview — real FTP server runs inside the APK"}
+          on={s.running}
+          onChange={toggle}
+        />
+        {s.running ? (
+          <div className="mt-4 flex flex-1 items-center gap-5">
+            <QR value={displayUrl} size={136} />
+            <div className="min-w-0 flex-1 space-y-2">
+              <div className="inline-flex items-center gap-1.5 rounded-full bg-emerald-500/20 px-2.5 py-0.5 text-[0.75rem] font-semibold text-emerald-300">
+                <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" /> Live FTP Server · {s.clients} connected
+              </div>
+              <Ltr className="mono block break-all text-[1.2rem] font-bold text-ink">{displayUrl}</Ltr>
+              <div className="text-[0.84rem] text-ink2">
+                {s.anonymous ? "Anonymous login enabled (or user " : "User "}
+                <span className="mono text-ink">{s.username}</span>
+                {s.anonymous ? ")" : ` · Password ${s.password ? "required" : "empty"}`}
+              </div>
+              <div className="flex gap-2 pt-1">
+                <Btn sm onClick={copyUrl}>{copied ? <Check size={12} /> : <Copy size={12} />} {copied ? "Copied" : "Copy URL"}</Btn>
+                <Btn sm onClick={() => go("Files", { dir: "internal" })}><FolderOpen size={12} /> Open Storage</Btn>
+              </div>
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-1 flex-col items-center justify-center gap-2 text-center text-[0.94rem] text-muted">
+            <Server size={30} className="opacity-50" />
+            <div>FTP server is off. Connect from FileZilla, Solid Explorer, Windows Explorer, or macOS Finder once started.</div>
+          </div>
+        )}
+      </div>
+
+      <div className="card flex min-h-0 flex-col gap-3 p-5">
+        <div className="text-[1.15rem] font-bold">FTP Settings & Activity</div>
+        <div className="grid grid-cols-2 gap-3 text-[0.86rem]">
+          <label className="block">
+            <span className="mb-1 block text-[0.78rem] text-muted">Port</span>
+            <input
+              className="input mono w-full"
+              dir="ltr"
+              type="number"
+              disabled={s.running}
+              value={s.port}
+              onChange={(e) => ftpState.set({ port: Math.max(1024, Math.min(65520, Number(e.target.value) || 2121)) })}
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-[0.78rem] text-muted">Username</span>
+            <input
+              className="input mono w-full"
+              dir="ltr"
+              disabled={s.running}
+              value={s.username}
+              onChange={(e) => ftpState.set({ username: e.target.value })}
+            />
+          </label>
+        </div>
+        <label className="block text-[0.86rem]">
+          <span className="mb-1 block text-[0.78rem] text-muted">Password (leave blank for no password)</span>
+          <input
+            className="input mono w-full"
+            dir="ltr"
+            type="password"
+            disabled={s.running}
+            value={s.password}
+            onChange={(e) => ftpState.set({ password: e.target.value })}
+            placeholder="Optional password"
+          />
+        </label>
+        <Toggle
+          label="Allow anonymous login"
+          desc="Lets FileZilla / Windows Explorer connect without typing credentials"
+          on={s.anonymous}
+          onChange={(v) => !s.running && ftpState.set({ anonymous: v })}
+        />
+        <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-line bg-black/25 p-3">
+          <div className="mb-1.5 text-[0.74rem] font-semibold uppercase tracking-wider text-muted">Activity Log</div>
+          {s.logs.length ? (
+            s.logs.map((l, i) => <div key={i} className="mono text-[0.78rem] text-ink2">• {l}</div>)
+          ) : (
+            <div className="text-[0.82rem] text-muted">No FTP events yet.</div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export default function Transfer() {
   const s = xfer.use();
+  const ftp = ftpState.use();
   const { params, nonce } = ui.use();
-  const [view, setView] = useState<"hub" | "web" | "lan">((params.view as "lan") ?? "web");
+  const [view, setView] = useState<"hub" | "web" | "ftp" | "lan">((params.view as "lan") ?? "web");
   useEffect(() => {
     if (params.view) setView(params.view as "lan");
   }, [nonce]);
@@ -892,19 +1056,31 @@ export default function Transfer() {
   const tile = "f-card card flex min-h-0 flex-col justify-between p-5 text-start";
   return (
     <div className="flex h-full flex-col gap-4 pt-5">
-      <Seg value={view} options={[["web", "Web Connect"], ["lan", "LAN & Cloud"], ["hub", "Overview"]]} onChange={setView} />
+      <Seg value={view} options={[["web", "Web Connect"], ["ftp", "FTP Server"], ["lan", "LAN & Cloud"], ["hub", "Overview"]]} onChange={setView} />
       {view === "hub" && (
-        <div className="grid min-h-0 flex-1 grid-cols-2 gap-5">
+        <div className="grid min-h-0 flex-1 grid-cols-3 gap-5">
           <button data-autofocus className={tile} onClick={() => setView("web")}>
             <div className="flex items-center gap-3 text-[1.45rem] font-bold"><Globe size={24} className="text-accent" /> Web Connect</div>
             <div className="mt-2 space-y-2 text-[0.95rem] text-ink2">
-              <div>Upload photos, videos, PDFs & APKs straight from your phone or laptop browser to <span className="mono">/sdcard/Download</span>.</div>
+              <div>Upload photos, videos, PDFs & APKs (up to 2 GB) straight from your phone or laptop browser to <span className="mono">/sdcard/Download</span>.</div>
               <div className="flex items-center gap-2 text-[0.86rem] text-muted">
                 <Wifi size={14} /> {s.server ? `Live at ${s.serverUrl || `http://${getLanIp()}:8088`} · PIN ${s.pin}` : native ? `LAN IP ${getLanIp()} · Port 8088` : "Laptop browser preview"}
               </div>
             </div>
             <div className="mt-4 flex items-center gap-2 text-[0.9rem] font-semibold text-accent">
               <ShieldCheck size={15} /> PIN-protected local HTTP server ›
+            </div>
+          </button>
+          <button className={tile} onClick={() => setView("ftp")}>
+            <div className="flex items-center gap-3 text-[1.45rem] font-bold"><Server size={24} className="text-accent" /> FTP Server</div>
+            <div className="mt-2 space-y-2 text-[0.95rem] text-ink2">
+              <div>Browse, copy, rename, and transfer entire folders over Wi-Fi using FileZilla, Finder, or Windows Explorer.</div>
+              <div className="flex items-center gap-2 text-[0.86rem] text-muted">
+                <Wifi size={14} /> {ftp.running ? `Live at ${ftp.url || `ftp://${getLanIp()}:${ftp.port}`}` : `Port ${ftp.port} · Passive FTP`}
+              </div>
+            </div>
+            <div className="mt-4 flex items-center gap-2 text-[0.9rem] font-semibold text-accent">
+              <Server size={15} /> Manage FTP server ›
             </div>
           </button>
           <button className={tile} onClick={() => setView("lan")}>
@@ -922,6 +1098,7 @@ export default function Transfer() {
         </div>
       )}
       {view === "web" && <WebConnect />}
+      {view === "ftp" && <FtpServerPanel />}
       {view === "lan" && <LanCloud />}
     </div>
   );
