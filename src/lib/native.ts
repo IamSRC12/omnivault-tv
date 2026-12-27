@@ -126,6 +126,16 @@ export const getNativeInstalledAppsAsync = () =>
     ? callNativeAsync<NativeAppEntry[]>((id) => bridge()!.getInstalledAppsAsync!(id), [])
     : Promise.resolve(getNativeInstalledApps());
 
+export async function promptNativeText(title: string, initialValue = "", hint = ""): Promise<string | null> {
+  const b = bridge();
+  if (!b?.promptText) return null;
+  try {
+    return await callNativeAsync<string>((id) => b.promptText!(id, title, initialValue, hint), initialValue);
+  } catch {
+    return null;
+  }
+}
+
 // Stream local files via WebView shouldInterceptRequest instead of Base64 or file://
 export const localFileStreamUrl = (path: string) =>
   `https://appassets.omnivault.local/__local?path=${encodeURIComponent(path)}`;

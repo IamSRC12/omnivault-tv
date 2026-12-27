@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Cloud, Copy, ExternalLink, FolderOpen, Globe, LogOut, Network, PackagePlus, Plus, RefreshCw, Server, ShieldCheck, Trash2, Upload, Wifi } from "lucide-react";
+import { Check, Cloud, Copy, ExternalLink, FolderOpen, Globe, LogOut, Network, PackagePlus, PencilLine, Plus, RefreshCw, Server, ShieldCheck, Trash2, Upload, Wifi } from "lucide-react";
 import { Btn, Ltr, Modal, QR, Seg, Toggle } from "@/components/ui";
 import { createStore, go, toast, ui } from "@/lib/store";
-import { nativeInstallApk } from "@/lib/native";
+import { nativeInstallApk, promptNativeText } from "@/lib/native";
 import { openItem } from "@/media/engine";
 import { installApk } from "@/tabs/Apps";
 import { add, ensureCloudMount, findOrCreateNativeNode, get as getNode, ingestFiles, loadNativeDirAsync, removeCloudMount, uniqueName, vfsStore } from "@/lib/vfs";
@@ -518,6 +518,11 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
     });
   };
 
+  const editWithRemote = async (fieldTitle: string, currentVal: string, hint: string, setter: (v: string) => void) => {
+    const val = await promptNativeText(fieldTitle, currentVal, hint);
+    if (val !== null) setter(val.trim());
+  };
+
   return (
     <Modal
       title={`${account ? "Edit / Sign in:" : "Add"} ${account ? account.label : meta.label}`}
@@ -590,23 +595,49 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
 
         <label className="block">
           <span className="mb-1 block text-[0.8rem] text-muted">Account Name (optional — e.g. Personal, Movies, Work)</span>
-          <input
-            className="input w-full"
-            value={label}
-            onChange={(e) => setLabel(e.target.value)}
-            placeholder={`${meta.label} Personal`}
-          />
+          <div className="flex items-center gap-2">
+            <input
+              className="input min-w-0 flex-1"
+              value={label}
+              onChange={(e) => setLabel(e.target.value)}
+              onKeyDown={(e) => {
+                if (native && e.key === "Enter") {
+                  e.preventDefault();
+                  void editWithRemote("Account Name", label, `${meta.label} Personal`, setLabel);
+                }
+              }}
+              placeholder={`${meta.label} Personal`}
+            />
+            {native && (
+              <Btn sm onClick={() => void editWithRemote("Account Name", label, `${meta.label} Personal`, setLabel)}>
+                <PencilLine size={13} /> Edit
+              </Btn>
+            )}
+          </div>
         </label>
 
         <label className="block">
           <span className="mb-1 block text-[0.8rem] text-muted">{meta.label} OAuth Client ID</span>
-          <input
-            className="input mono w-full"
-            dir="ltr"
-            value={clientId}
-            onChange={(e) => setClientId(e.target.value)}
-            placeholder="Paste Client ID (or send from phone via QR above)"
-          />
+          <div className="flex items-center gap-2">
+            <input
+              className="input mono min-w-0 flex-1"
+              dir="ltr"
+              value={clientId}
+              onChange={(e) => setClientId(e.target.value)}
+              onKeyDown={(e) => {
+                if (native && e.key === "Enter") {
+                  e.preventDefault();
+                  void editWithRemote(`${meta.label} Client ID`, clientId, "Paste or type Client ID", setClientId);
+                }
+              }}
+              placeholder="Paste Client ID (or send from phone via QR above)"
+            />
+            {native && (
+              <Btn sm onClick={() => void editWithRemote(`${meta.label} Client ID`, clientId, "Paste or type Client ID", setClientId)}>
+                <PencilLine size={13} /> Edit
+              </Btn>
+            )}
+          </div>
         </label>
 
         {provider === "gdrive" && (
@@ -616,17 +647,30 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
                 ? "Google Client Secret (required for Desktop App — starts with GOCSPX-)"
                 : "Google Client Secret (optional for Web App)"}
             </span>
-            <input
-              className="input mono w-full"
-              dir="ltr"
-              value={clientSecret}
-              onChange={(e) => setClientSecret(e.target.value)}
-              placeholder={
-                isGoogleDesktop
-                  ? "Paste Client Secret from Google Cloud Console (GOCSPX-...)"
-                  : "Leave blank for instant sign-in, or paste Client Secret for permanent auto-refresh"
-              }
-            />
+            <div className="flex items-center gap-2">
+              <input
+                className="input mono min-w-0 flex-1"
+                dir="ltr"
+                value={clientSecret}
+                onChange={(e) => setClientSecret(e.target.value)}
+                onKeyDown={(e) => {
+                  if (native && e.key === "Enter") {
+                    e.preventDefault();
+                    void editWithRemote("Google Client Secret", clientSecret, "GOCSPX-...", setClientSecret);
+                  }
+                }}
+                placeholder={
+                  isGoogleDesktop
+                    ? "Paste Client Secret from Google Cloud Console (GOCSPX-...)"
+                    : "Leave blank for instant sign-in, or paste Client Secret for permanent auto-refresh"
+                }
+              />
+              {native && (
+                <Btn sm onClick={() => void editWithRemote("Google Client Secret", clientSecret, "GOCSPX-...", setClientSecret)}>
+                  <PencilLine size={13} /> Edit
+                </Btn>
+              )}
+            </div>
           </label>
         )}
 

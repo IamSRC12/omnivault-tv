@@ -3,9 +3,11 @@ package app.omnivault.tv;
 import android.Manifest;
 import android.annotation.SuppressLint;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageInfo;
@@ -23,6 +25,7 @@ import android.os.StatFs;
 import android.os.SystemClock;
 import android.provider.MediaStore;
 import android.provider.Settings;
+import android.text.InputType;
 import android.util.Base64;
 import android.util.Log;
 import android.view.KeyEvent;
@@ -32,6 +35,7 @@ import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.ConsoleMessage;
 import android.webkit.JavascriptInterface;
 import android.webkit.MimeTypeMap;
@@ -42,6 +46,7 @@ import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.Toast;
 
@@ -683,6 +688,63 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void logError(String message) {
             Log.e(TAG, "JS: " + (message != null ? message : ""));
+        }
+
+        @JavascriptInterface
+        public void promptText(final int reqId, final String title, final String initialValue, final String hint) {
+            runOnUiThread(() -> {
+                final EditText input = new EditText(MainActivity.this);
+                input.setSingleLine(true);
+                input.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+                input.setText(initialValue != null ? initialValue : "");
+                if (hint != null) input.setHint(hint);
+                input.setSelection(input.getText().length());
+                int pad = (int) (18 * getResources().getDisplayMetrics().density);
+                FrameLayout wrap = new FrameLayout(MainActivity.this);
+                wrap.setPadding(pad, pad / 2, pad, 0);
+                wrap.addView(input, new FrameLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                ));
+                AlertDialog dialog = new AlertDialog.Builder(MainActivity.this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                        .setTitle(title != null ? title : "Edit")
+                        .setView(wrap)
+                        .setPositiveButton("Save", (d, w) -> {
+                            String val = input.getText().toString();
+                            if (webView != null) {
+                                webView.evaluateJavascript(
+                                        "window.__ovResolve && window.__ovResolve(" + reqId + "," + JSONObject.quote(JSONObject.quote(val)) + ");",
+                                        null
+                                );
+                            }
+                        })
+                        .setNegativeButton("Cancel", (d, w) -> {
+                            if (webView != null) {
+                                webView.evaluateJavascript(
+                                        "window.__ovReject && window.__ovReject(" + reqId + ",'cancelled');",
+                                        null
+                                );
+                            }
+                        })
+                        .setOnCancelListener(d -> {
+                            if (webView != null) {
+                                webView.evaluateJavascript(
+                                        "window.__ovReject && window.__ovReject(" + reqId + ",'cancelled');",
+                                        null
+                                );
+                            }
+                        })
+                        .create();
+                if (dialog.getWindow() != null) {
+                    dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
+                }
+                dialog.show();
+                input.requestFocus();
+                input.postDelayed(() -> {
+                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) imm.showSoftInput(input, InputMethodManager.SHOW_IMPLICIT);
+                }, 120);
+            });
         }
 
         @JavascriptInterface

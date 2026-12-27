@@ -28,6 +28,7 @@ interface Window {
   OmniVaultNative?: {
     isNative: () => boolean;
     logError?: (msg: string) => void;
+    promptText?: (reqId: number, title: string, initialValue: string, hint: string) => void;
     setNativeEnterPassthrough?: (passthrough: boolean) => void;
     getDeviceIp: () => string;
     getDeviceInfo: () => string;
