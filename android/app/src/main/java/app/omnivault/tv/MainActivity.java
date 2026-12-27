@@ -160,14 +160,15 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void onCloudClientIdReceived(String provider, String clientId, String clientSecret, String label) {
+            public void onCloudClientIdReceived(String provider, String clientId, String clientSecret, String label, String clientType) {
                 runOnUiThread(() -> {
                     if (webView != null) {
                         String js = "window.__onNativeCloudClientId && window.__onNativeCloudClientId("
                                 + JSONObject.quote(provider) + ","
                                 + JSONObject.quote(clientId) + ","
                                 + JSONObject.quote(clientSecret != null ? clientSecret : "") + ","
-                                + JSONObject.quote(label != null ? label : "") + ");";
+                                + JSONObject.quote(label != null ? label : "") + ","
+                                + JSONObject.quote(clientType != null ? clientType : "") + ");";
                         webView.evaluateJavascript(js, null);
                     }
                     Toast.makeText(MainActivity.this, "Account added from phone!", Toast.LENGTH_SHORT).show();
@@ -756,6 +757,16 @@ public class MainActivity extends Activity {
             } catch (Exception e) {
                 return "{}";
             }
+        }
+
+        @JavascriptInterface
+        public int getOAuthLoopbackPort() {
+            if (webConnectServer == null) return 8088;
+            if (!webConnectServer.isRunning()) {
+                webConnectServer.start("", 8088, 900);
+            }
+            int p = webConnectServer.getPort();
+            return p > 0 ? p : 8088;
         }
 
         @JavascriptInterface

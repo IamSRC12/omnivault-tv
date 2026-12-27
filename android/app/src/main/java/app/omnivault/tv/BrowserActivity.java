@@ -617,8 +617,11 @@ public class BrowserActivity extends Activity {
 
     private boolean maybeInterceptOAuth(String url) {
         if (url == null) return false;
+        boolean hasOAuthParams = url.contains("access_token=") || url.contains("code=");
+        boolean isLocalLoopback = url.startsWith("http://127.0.0.1:") || url.startsWith("http://localhost:");
         boolean looksLikeCallback = url.contains("/oauth-callback")
-                || (authMode && (url.contains("access_token=") || url.contains("code=")));
+                || (isLocalLoopback && hasOAuthParams)
+                || (authMode && hasOAuthParams);
         if (!looksLikeCallback) return false;
 
         Uri uri = Uri.parse(url);

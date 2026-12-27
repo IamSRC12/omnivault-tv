@@ -354,9 +354,10 @@ export default function App() {
         void completeOAuth(provider, accountId || "", accessToken || undefined, undefined, code || undefined);
       }
     };
-    window.__onNativeCloudClientId = (provider: string, cid: string, csec?: string, lbl?: string) => {
+    window.__onNativeCloudClientId = (provider: string, cid: string, csec?: string, lbl?: string, ctype?: string) => {
       if (provider !== "gdrive" && provider !== "onedrive" && provider !== "dropbox") return;
-      const acct = upsertCloudAccount({ provider, clientId: cid, clientSecret: csec, label: lbl });
+      const parsedType = ctype === "desktop" || ctype === "web" ? ctype : undefined;
+      const acct = upsertCloudAccount({ provider, clientId: cid, clientSecret: csec, label: lbl, clientType: parsedType });
       toast(`${acct.label} added! Click Sign in to connect.`);
       window.dispatchEvent(new CustomEvent("omnivault-clientid-received", { detail: { provider, account: acct } }));
     };

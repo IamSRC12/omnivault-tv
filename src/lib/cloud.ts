@@ -26,6 +26,8 @@ export interface WebDavConn {
   persistPassword?: boolean;
 }
 
+export type GoogleClientType = "desktop" | "web";
+
 export interface CloudAccount {
   id: string;
   provider: OAuthProvider;
@@ -33,6 +35,7 @@ export interface CloudAccount {
   email?: string;
   clientId: string;
   clientSecret?: string;
+  clientType?: GoogleClientType;
   accessToken?: string;
   refreshToken?: string;
   expiresAt?: number;
@@ -242,9 +245,33 @@ export function clearOAuthToken(provider: OAuthProvider) {
   cloudStore.set({ tokens: next });
 }
 
-export function getOAuthRedirectUri(provider: OAuthProvider): string {
+export function getActiveLoopbackPort(): number {
   if (isNativeCloudEnv()) {
-    return `http://127.0.0.1:8088/oauth-callback/${provider}`;
+    try {
+      const p = window.OmniVaultNative?.getOAuthLoopbackPort?.();
+      if (p && p > 0) return p;
+    } catch {
+      /* ignore */
+    }
+  }
+  return 8088;
+}
+
+export function getEffectiveGoogleClientType(account?: Pick<CloudAccount, "provider" | "clientType" | "clientSecret">): GoogleClientType {
+  if (account?.clientType === "desktop" || account?.clientType === "web") return account.clientType;
+  if (isNativeCloudEnv() && account?.clientSecret?.trim()) return "desktop";
+  return "web";
+}
+
+export function getOAuthRedirectUri(provider: OAuthProvider, clientType?: GoogleClientType): string {
+  if (isNativeCloudEnv()) {
+    const port = getActiveLoopbackPort();
+    // Google Desktop app OAuth clients automatically allow root loopback http://127.0.0.1:<port>
+    // with ZERO Authorized Redirect URI configuration in Google Cloud Console.
+    if (provider === "gdrive" && clientType === "desktop") {
+      return `http://127.0.0.1:${port}`;
+    }
+    return `http://127.0.0.1:${port}/oauth-callback/${provider}`;
   }
   return `${window.location.origin}/oauth-callback/${provider}`;
 }
@@ -270,9 +297,14 @@ export function upsertCloudAccount(input: {
   clientId: string;
   clientSecret?: string;
   label?: string;
+  clientType?: GoogleClientType;
 }): CloudAccount {
   const cid = input.clientId.trim();
   const csec = (input.clientSecret ?? "").trim() || undefined;
+  const ctype: GoogleClientType | undefined =
+    input.provider === "gdrive"
+      ? (input.clientType ?? (isNativeCloudEnv() && csec ? "desktop" : "web"))
+      : undefined;
   const list = cloudStore.get().accounts;
   if (cid) setOAuthClientId(input.provider, cid);
 
@@ -283,6 +315,7 @@ export function upsertCloudAccount(input: {
         ...existing,
         clientId: cid,
         clientSecret: csec,
+        clientType: ctype ?? existing.clientType,
         label: input.label?.trim() || existing.label,
       };
       const next = list.map((a) => (a.id === updated.id ? updated : a));
@@ -299,6 +332,7 @@ export function upsertCloudAccount(input: {
     label: input.label?.trim() || `${OAUTH_META[input.provider].label} #${sameCount + 1}`,
     clientId: cid,
     clientSecret: csec,
+    clientType: ctype,
   };
   const next = [...list, created];
   saveStoredAccounts(next);
@@ -391,12 +425,13 @@ async function createPkcePair(key: string) {
 export async function buildAccountAuthUrl(account: CloudAccount): Promise<string> {
   const meta = OAUTH_META[account.provider];
   const state = makeAccountState(account.provider, account.id);
-  const redirectUri = getOAuthRedirectUri(account.provider);
+  const googleType = account.provider === "gdrive" ? getEffectiveGoogleClientType(account) : undefined;
+  const redirectUri = getOAuthRedirectUri(account.provider, googleType);
   const googleSecret = account.clientSecret || (import.meta.env.VITE_GOOGLE_CLIENT_SECRET ?? "").trim();
 
-  // Google Web/Desktop OAuth requires client_secret for `code` exchange.
-  // If user didn't supply a Client Secret, use Implicit `token` flow so Google Drive works with zero error!
-  if (account.provider === "gdrive" && !googleSecret) {
+  // Google Desktop app clients ONLY support response_type=code on root loopback http://127.0.0.1:<port>.
+  // Google Web application clients without a Client Secret fall back to Implicit `token` flow.
+  if (account.provider === "gdrive" && googleType === "web" && !googleSecret) {
     const params = new URLSearchParams({
       client_id: account.clientId,
       redirect_uri: redirectUri,
@@ -482,11 +517,12 @@ export async function exchangeAccountOAuthCode(accountId: string, code: string) 
       /* ignore */
     }
   }
+  const googleType = acct.provider === "gdrive" ? getEffectiveGoogleClientType(acct) : undefined;
   const params: Record<string, string> = {
     grant_type: "authorization_code",
     client_id: acct.clientId,
     code,
-    redirect_uri: getOAuthRedirectUri(acct.provider),
+    redirect_uri: getOAuthRedirectUri(acct.provider, googleType),
     code_verifier: verifier,
   };
   const secret = acct.clientSecret || (acct.provider === "gdrive" ? (import.meta.env.VITE_GOOGLE_CLIENT_SECRET ?? "").trim() : "");

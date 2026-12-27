@@ -54,7 +54,7 @@ public class WebConnectServer {
     public interface Callback {
         void onFileUploaded(String filename, long size, String absolutePath);
         void onOAuthCallback(String provider, String accountId, String accessToken, String code);
-        void onCloudClientIdReceived(String provider, String clientId, String clientSecret, String label);
+        void onCloudClientIdReceived(String provider, String clientId, String clientSecret, String label, String clientType);
         void onServerStopped(String reason);
     }
 
@@ -267,6 +267,11 @@ public class WebConnectServer {
 
             if ("GET".equals(method) && ("/".equals(path) || "/index.html".equals(path))) {
                 touchActivity();
+                if (queryParams.containsKey("code") || queryParams.containsKey("error") || queryParams.containsKey("state")) {
+                    String html = buildOAuthCallbackHtml();
+                    sendResponse(out, 200, "OK", "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
+                    return;
+                }
                 String html = buildUploadPageHtml(detectLocalIpAddress(), activePort);
                 sendResponse(out, 200, "OK", "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
                 return;
@@ -977,7 +982,8 @@ public class WebConnectServer {
                 + "var code=qs.get('code')||'';"
                 + "var state=hash.get('state')||qs.get('state')||'';"
                 + "var sp=state.split('|');"
-                + "var pathPart=(window.location.pathname||'').replace(/^\\/oauth-callback\\/?/,'').split('/')[0];"
+                + "var pm=(window.location.pathname||'').match(/^\\/oauth-callback\\/([^\\/]+)/);"
+                + "var pathPart=pm?pm[1]:'';"
                 + "var provider=pathPart||qs.get('oauth_provider')||sp[0]||'';"
                 + "var accountId=sp[1]||'';"
                 + "var err=qs.get('error')||hash.get('error')||'';"
@@ -1012,13 +1018,14 @@ public class WebConnectServer {
         String clientId = json.optString("clientId", "").trim();
         String clientSecret = json.optString("clientSecret", "").trim();
         String label = json.optString("label", "").trim();
+        String clientType = json.optString("clientType", "").trim();
         if ((!"gdrive".equals(provider) && !"onedrive".equals(provider) && !"dropbox".equals(provider)) || clientId.isEmpty()) {
             sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Missing provider or Client ID\"}");
             return;
         }
         touchActivity();
         if (callback != null) {
-            callback.onCloudClientIdReceived(provider, clientId, clientSecret, label);
+            callback.onCloudClientIdReceived(provider, clientId, clientSecret, label, clientType);
         }
         sendJson(out, 200, "OK", "{\"ok\":true}");
     }
@@ -1059,18 +1066,18 @@ public class WebConnectServer {
                     + "Start with Step 1 now.";
         }
         return "Act as a patient, friendly tech helper. Assume I know NOTHING about technology, coding, APIs, or developer websites. Explain everything in plain, simple everyday English with zero jargon.\n\n"
-                + "Help me get a FREE Google Drive OAuth Client ID so I can connect my Google Drive to my TV app (OmniVault TV).\n\n"
+                + "Help me get a FREE Google Drive OAuth Client ID and Client Secret so I can connect my Google Drive to my TV app (OmniVault TV).\n\n"
                 + "Exact technical settings I need (just tell me where to click and what to type):\n"
                 + "- Website: https://console.cloud.google.com/\n"
                 + "- Enable: Google Drive API\n"
                 + "- OAuth consent screen: External -> Testing mode (100% FREE, no credit card or billing) -> add my Gmail under Test users\n"
-                + "- Credentials: Create OAuth client ID -> Web application\n"
-                + "- Authorized redirect URI (exact): " + redirect + "\n\n"
+                + "- Credentials: Create OAuth client ID -> Application type: Desktop app (NO Redirect URI needed!)\n"
+                + "- IMPORTANT: When Google shows the 'OAuth client created' popup, help me copy BOTH the Client ID AND the Client secret.\n\n"
                 + "Rules:\n"
                 + "1. Give ONLY ONE tiny step at a time (1-2 sentences max).\n"
                 + "2. Tell me the exact button or menu text to tap/click.\n"
                 + "3. Wait for me to reply 'done' before giving the next step.\n"
-                + "4. At the end, show me how to copy BOTH my Client ID (ends with .apps.googleusercontent.com) AND my Client secret (optional, keeps me logged in forever).\n\n"
+                + "4. At the end, make sure I copy BOTH my Client ID (ends with .apps.googleusercontent.com) and my Client secret (starts with GOCSPX-).\n\n"
                 + "Start with Step 1 now.";
     }
 
@@ -1117,7 +1124,10 @@ public class WebConnectServer {
                 + "<p class='sub'>Once ChatGPT or Gemini gives you your Client ID, paste it here to send straight to OmniVault TV:</p>"
                 + "<input id='lbl' type='text' placeholder='Account name (optional, e.g. Personal)' autocomplete='off'>"
                 + "<input id='cid' type='text' placeholder='Paste your " + label + " Client ID here' autocomplete='off' spellcheck='false'>"
-                + ("gdrive".equals(provider) ? "<input id='csec' type='text' placeholder='Google Client Secret (optional — keeps login permanent)' autocomplete='off' spellcheck='false'>" : "")
+                + ("gdrive".equals(provider)
+                    ? "<select id='ctype' style='width:100%;box-sizing:border-box;background:#090A0D;color:#fff;border:1px solid #303647;border-radius:12px;padding:12px;font-size:14px;margin:8px 0 10px'><option value='desktop'>Desktop app (Recommended — no Redirect URI needed)</option><option value='web'>Web application (Custom Redirect URI)</option></select>"
+                      + "<input id='csec' type='text' placeholder='Google Client Secret (required for Desktop app, starts with GOCSPX-)' autocomplete='off' spellcheck='false'>"
+                    : "")
                 + "<button id='sendBtn' class='btn primary' type='button'>Send Account to TV</button>"
                 + "<div id='status' class='msg'></div>"
                 + "</div></div>"
@@ -1147,10 +1157,12 @@ public class WebConnectServer {
                 + " var lbl=(document.getElementById('lbl').value||'').trim();"
                 + " var secEl=document.getElementById('csec');"
                 + " var sec=secEl?(secEl.value||'').trim():'';"
+                + " var ctEl=document.getElementById('ctype');"
+                + " var ct=ctEl?(ctEl.value||'desktop'):'';"
                 + " var st=document.getElementById('status');"
                 + " if(!v){st.textContent='Paste your Client ID first.';return;}"
                 + " st.textContent='Sending to TV...';"
-                + " fetch('/cloud-client-id',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:PROVIDER,clientId:v,clientSecret:sec,label:lbl})})"
+                + " fetch('/cloud-client-id',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:PROVIDER,clientId:v,clientSecret:sec,label:lbl,clientType:ct})})"
                 + " .then(function(r){return r.json();})"
                 + " .then(function(d){"
                 + " if(d&&d.ok){st.style.color='#4ADE80';st.textContent='Sent! Look at your TV screen and tap Sign In.';}"

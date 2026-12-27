@@ -10,6 +10,8 @@ import {
   cloudStore,
   connectWebDav,
   getAccount,
+  getActiveLoopbackPort,
+  getEffectiveGoogleClientType,
   getOAuthClientId,
   getOAuthClientSource,
   getOAuthRedirectUri,
@@ -27,6 +29,7 @@ import {
   upsertCloudAccount,
   type CloudAccount,
   type CloudEntry,
+  type GoogleClientType,
   type OAuthProvider,
 } from "@/lib/cloud";
 import { fmtSize, kindOf } from "@/lib/util";
@@ -398,6 +401,9 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
   const [label, setLabel] = useState(() => account?.label ?? "");
   const [clientId, setClientId] = useState(() => account?.clientId || getOAuthClientId(provider));
   const [clientSecret, setClientSecret] = useState(() => account?.clientSecret ?? "");
+  const [clientType, setClientType] = useState<GoogleClientType>(() =>
+    account ? getEffectiveGoogleClientType(account) : (native ? "desktop" : "web"),
+  );
   const [copied, setCopied] = useState(false);
   const [launchState, setLaunchState] = useState<null | { mode: "popup" | "native"; url: string; blocked?: boolean }>(null);
   const [device, setDevice] = useState<null | { user_code: string; verification_uri: string }>(null);
@@ -405,8 +411,9 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const abortRef = useRef<AbortController | null>(null);
-  const redirectUri = getOAuthRedirectUri(provider);
+  const redirectUri = getOAuthRedirectUri(provider, provider === "gdrive" ? clientType : undefined);
   const source = getOAuthClientSource(provider);
+  const isGoogleDesktop = provider === "gdrive" && native && clientType === "desktop";
 
   useEffect(() => () => { abortRef.current?.abort(); }, []);
 
@@ -433,7 +440,14 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
       setErr(`Paste your ${meta.label} OAuth Client ID first (or scan the QR on your phone).`);
       return;
     }
-    const acct = upsertCloudAccount({ id: account?.id, provider, clientId: trimmed, clientSecret, label });
+    const acct = upsertCloudAccount({
+      id: account?.id,
+      provider,
+      clientId: trimmed,
+      clientSecret,
+      label,
+      clientType: provider === "gdrive" ? clientType : undefined,
+    });
     toast(`${acct.label} added — click Sign in whenever you're ready`);
     onClose();
   };
@@ -444,8 +458,19 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
       setErr(`Paste your ${meta.label} OAuth Client ID first.`);
       return;
     }
+    if (isGoogleDesktop && !clientSecret.trim() && !(import.meta.env.VITE_GOOGLE_CLIENT_SECRET ?? "").trim()) {
+      setErr("Google Desktop app sign-in needs your Client Secret (shown right below Client ID in Google Cloud Console). Paste it below, or switch Client Type to Web App.");
+      return;
+    }
     setErr("");
-    const acct = upsertCloudAccount({ id: account?.id, provider, clientId: trimmed, clientSecret, label });
+    const acct = upsertCloudAccount({
+      id: account?.id,
+      provider,
+      clientId: trimmed,
+      clientSecret,
+      label,
+      clientType: provider === "gdrive" ? clientType : undefined,
+    });
     setBusy(true);
     try {
       if (provider === "onedrive" && native) {
@@ -535,13 +560,33 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
           </div>
         )}
 
-        <div>
-          <span className="mb-1 block text-[0.8rem] text-muted">Authorized Redirect URI (copy into your OAuth app — NO query string)</span>
-          <div className="flex items-center gap-2">
-            <input className="input mono min-w-0 flex-1 text-[0.8rem]" dir="ltr" readOnly value={redirectUri} />
-            <Btn sm onClick={copyUri}>{copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}</Btn>
+        {provider === "gdrive" && native && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-fill/40 px-3 py-2">
+            <span className="text-[0.8rem] text-muted">Google Cloud OAuth Client Type</span>
+            <Seg
+              value={clientType}
+              options={[
+                ["desktop", "Desktop App (No URI needed)"],
+                ["web", "Web App (Custom URI)"],
+              ]}
+              onChange={setClientType}
+            />
           </div>
-        </div>
+        )}
+
+        {isGoogleDesktop ? (
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-[0.82rem] text-emerald-200">
+            <b>Desktop App mode active:</b> Google automatically allows <span className="mono">{redirectUri}</span> — you do <b>not</b> need to configure any Authorized Redirect URI in Google Cloud Console!
+          </div>
+        ) : (
+          <div>
+            <span className="mb-1 block text-[0.8rem] text-muted">Authorized Redirect URI (paste exact URL into your OAuth app — NO query string)</span>
+            <div className="flex items-center gap-2">
+              <input className="input mono min-w-0 flex-1 text-[0.8rem]" dir="ltr" readOnly value={redirectUri} />
+              <Btn sm onClick={copyUri}>{copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}</Btn>
+            </div>
+          </div>
+        )}
 
         <label className="block">
           <span className="mb-1 block text-[0.8rem] text-muted">Account Name (optional — e.g. Personal, Movies, Work)</span>
@@ -566,13 +611,21 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
 
         {provider === "gdrive" && (
           <label className="block">
-            <span className="mb-1 block text-[0.8rem] text-muted">Google Client Secret (optional)</span>
+            <span className="mb-1 block text-[0.8rem] text-muted">
+              {isGoogleDesktop
+                ? "Google Client Secret (required for Desktop App — starts with GOCSPX-)"
+                : "Google Client Secret (optional for Web App)"}
+            </span>
             <input
               className="input mono w-full"
               dir="ltr"
               value={clientSecret}
               onChange={(e) => setClientSecret(e.target.value)}
-              placeholder="Leave blank for instant sign-in, or paste Client Secret for permanent auto-refresh"
+              placeholder={
+                isGoogleDesktop
+                  ? "Paste Client Secret from Google Cloud Console (GOCSPX-...)"
+                  : "Leave blank for instant sign-in, or paste Client Secret for permanent auto-refresh"
+              }
             />
           </label>
         )}
@@ -601,7 +654,7 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
           <div className="flex items-center gap-3 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-3 text-[0.84rem] text-ink2">
             <RefreshCw size={16} className="shrink-0 animate-spin text-emerald-300" />
             <div>
-              <div className="font-semibold text-emerald-300">Loopback Sign-In Bridge Active (127.0.0.1:8088)</div>
+              <div className="font-semibold text-emerald-300">Loopback Sign-In Bridge Active (127.0.0.1:{getActiveLoopbackPort()})</div>
               <div className="mt-0.5">
                 Opened securely outside the WebView to avoid Google’s <span className="mono">disallowed_useragent</span> block. Complete sign-in in the browser window on your TV — OmniVault will return automatically.
               </div>

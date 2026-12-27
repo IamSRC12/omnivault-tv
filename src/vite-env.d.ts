@@ -17,7 +17,7 @@ interface Window {
   __onNativeUpload?: (name: string, size: number, path?: string) => void;
   __onFtpEvent?: (message: string) => void;
   __onNativeOAuth?: (provider: string, accountId: string, accessToken: string, code?: string) => void;
-  __onNativeCloudClientId?: (provider: string, clientId: string, clientSecret?: string, label?: string) => void;
+  __onNativeCloudClientId?: (provider: string, clientId: string, clientSecret?: string, label?: string, clientType?: string) => void;
   __onNativeDownload?: (name: string, size: number, url: string) => void;
   __onCloudProgress?: (jobId: string, done: number, total: number) => void;
   __onPermissionsUpdated?: (json: string) => void;
@@ -58,6 +58,7 @@ interface Window {
     startFtpServer?: (port: number, username: string, password: string, anonymous: boolean) => string;
     stopFtpServer?: () => void;
     getFtpStatus?: () => string;
+    getOAuthLoopbackPort?: () => number;
     getCloudGuideUrl?: (provider: string) => string;
     openBrowser: (url: string) => void;
     openAuthUrl: (url: string) => void;
