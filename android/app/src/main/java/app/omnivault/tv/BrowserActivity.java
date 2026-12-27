@@ -624,25 +624,45 @@ public class BrowserActivity extends Activity {
         Uri uri = Uri.parse(url);
         String host = uri.getHost() != null ? uri.getHost().toLowerCase(Locale.US) : "";
         boolean isLoopback = "127.0.0.1".equals(host) || "localhost".equals(host);
-        if (!isLoopback && !url.contains("oauth_provider=")) return false;
+        if (!isLoopback && !url.contains("/oauth-callback")) return false;
 
         String fragment = uri.getFragment();
         String accessToken = extractQueryValue(fragment, "access_token");
         if (accessToken == null || accessToken.isEmpty()) {
             accessToken = uri.getQueryParameter("access_token");
         }
-        String provider = uri.getQueryParameter("oauth_provider");
-        if (provider == null || provider.isEmpty()) {
-            provider = uri.getQueryParameter("provider");
+        String code = uri.getQueryParameter("code");
+        if (code == null || code.isEmpty()) {
+            code = extractQueryValue(fragment, "code");
         }
-        if (provider == null || provider.isEmpty()) {
-            provider = extractQueryValue(fragment, "state");
+
+        String state = uri.getQueryParameter("state");
+        if (state == null || state.isEmpty()) {
+            state = extractQueryValue(fragment, "state");
         }
-        if (provider == null || provider.isEmpty()) {
-            provider = uri.getQueryParameter("state");
+        String[] stateParts = state != null ? state.split("\\|") : new String[0];
+
+        String provider = "";
+        String path = uri.getPath();
+        if (path != null && path.startsWith("/oauth-callback/")) {
+            provider = path.substring("/oauth-callback/".length()).split("/")[0];
         }
-        if (accessToken != null && !accessToken.isEmpty()) {
-            MainActivity.notifyNativeOAuth(provider != null ? provider : "", accessToken);
+        if (provider.isEmpty()) {
+            String qp = uri.getQueryParameter("oauth_provider");
+            provider = qp != null ? qp : "";
+        }
+        if (provider.isEmpty() && stateParts.length > 0) {
+            provider = stateParts[0];
+        }
+        String accountId = stateParts.length > 1 ? stateParts[1] : "";
+
+        if ((accessToken != null && !accessToken.isEmpty()) || (code != null && !code.isEmpty())) {
+            MainActivity.notifyNativeOAuth(
+                    provider,
+                    accountId,
+                    accessToken != null ? accessToken : "",
+                    code != null ? code : ""
+            );
             Toast.makeText(this, "Signed in! Returning to OmniVault…", Toast.LENGTH_SHORT).show();
             finish();
             return true;

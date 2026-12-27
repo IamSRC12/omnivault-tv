@@ -80,7 +80,7 @@ async function downloadCloudToDevice(n: VNode) {
   const label = getCloudDisplayName(n.cloudProvider);
   if (isNativeRuntime() && n.cloudProvider !== "webdav" && window.OmniVaultNative?.downloadCloudToDisk) {
     try {
-      const target = await resolveCloudDownloadTarget(n.cloudProvider as OAuthProvider, n.cloudPath || n.cloudHref || "", n.cloudHref);
+      const target = await resolveCloudDownloadTarget(n.cloudProvider as OAuthProvider, n.cloudId, n.cloudPath || n.cloudHref || "", n.cloudHref);
       const jobId = `cdl-${cloudDlSeq++}`;
       const prevProg = window.__onCloudProgress;
       let lastPct = -1;
@@ -504,7 +504,7 @@ export default function Files() {
       // Instant video/audio streaming via direct CDN URL or WebConnectServer /cloud-stream proxy
       if (n.cloudProvider !== "webdav" && (fk === "video" || fk === "audio")) {
         toast(`Streaming ${n.name} from ${label}…`);
-        void resolveCloudDownloadTarget(n.cloudProvider as OAuthProvider, n.cloudPath || n.cloudHref || "", n.cloudHref)
+        void resolveCloudDownloadTarget(n.cloudProvider as OAuthProvider, n.cloudId, n.cloudPath || n.cloudHref || "", n.cloudHref)
           .then((target) => {
             let playUrl = target.url;
             const auth = target.headers.Authorization ?? "";

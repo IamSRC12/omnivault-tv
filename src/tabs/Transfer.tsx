@@ -7,21 +7,25 @@ import { openItem } from "@/media/engine";
 import { installApk } from "@/tabs/Apps";
 import { add, ensureCloudMount, findOrCreateNativeNode, get as getNode, ingestFiles, loadNativeDirAsync, removeCloudMount, uniqueName, vfsStore } from "@/lib/vfs";
 import {
-  clearOAuthToken,
   cloudStore,
   connectWebDav,
   getOAuthClientId,
   getOAuthClientSource,
   getOAuthRedirectUri,
-  getOAuthToken,
+  isAccountAuthed,
   isNativeCloudEnv,
+  listCloudFolder,
   OAUTH_META,
   OAUTH_PROVIDERS,
-  openOAuthPopup,
+  openAccountOAuth,
   pollOneDriveDeviceLogin,
+  removeCloudAccount,
   removeWebDav,
-  setOAuthClientId,
+  signOutAccount,
   startOneDriveDeviceLogin,
+  upsertCloudAccount,
+  type CloudAccount,
+  type CloudEntry,
   type OAuthProvider,
 } from "@/lib/cloud";
 import { fmtSize, kindOf } from "@/lib/util";
@@ -402,10 +406,12 @@ function WebDavModal({ onClose }: { onClose: () => void }) {
   );
 }
 
-function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: () => void }) {
+function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; account?: CloudAccount; onClose: () => void }) {
   const meta = OAUTH_META[provider];
   const native = isNativeEnv();
-  const [clientId, setClientId] = useState(() => getOAuthClientId(provider));
+  const [label, setLabel] = useState(() => account?.label ?? "");
+  const [clientId, setClientId] = useState(() => account?.clientId || getOAuthClientId(provider));
+  const [clientSecret, setClientSecret] = useState(() => account?.clientSecret ?? "");
   const [copied, setCopied] = useState(false);
   const [launchState, setLaunchState] = useState<null | { mode: "popup" | "native"; url: string; blocked?: boolean }>(null);
   const [device, setDevice] = useState<null | { user_code: string; verification_uri: string }>(null);
@@ -423,16 +429,27 @@ function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: (
       setGuideUrl(getNativeBridge()!.getCloudGuideUrl!(provider));
     }
     const onReceived = (e: Event) => {
-      const d = (e as CustomEvent<{ provider: OAuthProvider; clientId: string }>).detail;
-      if (d?.provider === provider) setClientId(d.clientId);
+      const d = (e as CustomEvent<{ provider: OAuthProvider; account: CloudAccount }>).detail;
+      if (d?.provider === provider && d.account) {
+        setClientId(d.account.clientId);
+        if (d.account.clientSecret) setClientSecret(d.account.clientSecret);
+        setLabel(d.account.label);
+        onClose();
+      }
     };
     window.addEventListener("omnivault-clientid-received", onReceived);
     return () => window.removeEventListener("omnivault-clientid-received", onReceived);
-  }, [native, provider]);
+  }, [native, provider, onClose]);
 
-  const saveId = () => {
-    setOAuthClientId(provider, clientId);
-    toast(`Saved ${meta.label} Client ID locally`);
+  const addOnly = () => {
+    const trimmed = clientId.trim();
+    if (!trimmed) {
+      setErr(`Paste your ${meta.label} OAuth Client ID first (or scan the QR on your phone).`);
+      return;
+    }
+    const acct = upsertCloudAccount({ id: account?.id, provider, clientId: trimmed, clientSecret, label });
+    toast(`${acct.label} added — click Sign in whenever you're ready`);
+    onClose();
   };
 
   const signIn = async () => {
@@ -442,28 +459,27 @@ function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: (
       return;
     }
     setErr("");
-    setOAuthClientId(provider, trimmed);
+    const acct = upsertCloudAccount({ id: account?.id, provider, clientId: trimmed, clientSecret, label });
     setBusy(true);
     try {
       if (provider === "onedrive" && native) {
         abortRef.current?.abort();
         const ac = new AbortController();
         abortRef.current = ac;
-        const dc = await startOneDriveDeviceLogin(trimmed);
+        const dc = await startOneDriveDeviceLogin(acct.clientId);
         setDevice({ user_code: dc.user_code, verification_uri: dc.verification_uri });
         setBusy(false);
         try {
-          await pollOneDriveDeviceLogin(trimmed, dc.device_code, dc.interval, ac.signal);
+          await pollOneDriveDeviceLogin(acct.clientId, dc.device_code, dc.interval, ac.signal, acct.id);
           const mountId = ensureCloudMount({
             cloudProvider: "onedrive",
-            cloudId: "oauth:onedrive",
-            name: "OneDrive (Live)",
+            cloudId: acct.id,
+            name: `OneDrive · ${acct.email || acct.label}`,
             rootPath: "root",
           });
-          toast("OneDrive connected — loading files…");
-          window.dispatchEvent(new CustomEvent("omnivault-oauth-done", { detail: { provider: "onedrive", mountId } }));
+          toast(`${acct.label} connected!`);
+          window.dispatchEvent(new CustomEvent("omnivault-oauth-done", { detail: { provider: "onedrive", accountId: acct.id, mountId } }));
           onClose();
-          go("Files", { dir: mountId });
         } catch (pollErr) {
           if (!ac.signal.aborted) {
             setErr(pollErr instanceof Error ? pollErr.message : String(pollErr));
@@ -471,7 +487,7 @@ function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: (
         }
         return;
       }
-      const res = await openOAuthPopup(provider, trimmed);
+      const res = await openAccountOAuth(acct);
       setLaunchState(res);
       if (res.mode === "popup" && res.blocked) {
         setErr("Browser blocked the popup window. Allow popups for this site and click Sign in again.");
@@ -492,16 +508,18 @@ function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: (
 
   return (
     <Modal
-      title={`${clientId.trim() ? "Sign in to" : "Setup"} ${meta.label}`}
-      sub={provider === "onedrive" && native ? "Scan QR on your phone — zero remote typing" : "PKCE OAuth 2.0 — zero hardcoded secrets"}
+      title={`${account ? "Edit / Sign in:" : "Add"} ${account ? account.label : meta.label}`}
+      sub={provider === "onedrive" && native ? "Scan QR on your phone — zero remote typing" : "Multi-account OAuth 2.0 — zero hardcoded secrets"}
       onClose={() => { abortRef.current?.abort(); onClose(); }}
       width={620}
       footer={
         <>
           <Btn onClick={() => { abortRef.current?.abort(); onClose(); }}>Close</Btn>
-          <Btn onClick={saveId} disabled={!clientId.trim()}>Save Client ID</Btn>
+          <Btn onClick={addOnly} disabled={!clientId.trim()}>
+            <Plus size={14} /> {account ? "Save Account" : "Add Account"}
+          </Btn>
           <Btn kind="solid" disabled={!clientId.trim() || busy} onClick={() => void signIn()}>
-            <ExternalLink size={14} /> {busy ? "Starting…" : `Sign in with ${meta.shortLabel}`}
+            <ExternalLink size={14} /> {busy ? "Starting…" : account ? `Sign in ${meta.shortLabel}` : `Add & Sign In`}
           </Btn>
         </>
       }
@@ -513,11 +531,11 @@ function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: (
               <QR value={guideUrl} size={126} />
             </div>
             <div className="space-y-1 text-[0.84rem] text-ink2">
-              <div className="font-bold text-accent">Scan with Phone — 2-Minute AI Guided Setup</div>
+              <div className="font-bold text-accent">Scan with Phone — Send Client ID Without Typing!</div>
               <div>1. Scan QR → tap <b>Copy Prompt for Sign In</b></div>
               <div>2. Open <b>ChatGPT</b> or <b>Gemini</b> and paste it</div>
               <div>3. Follow the simple step-by-step guide</div>
-              <div>4. Paste the Client ID on your phone to send it straight to this TV</div>
+              <div>4. Paste Nickname + Client ID{provider === "gdrive" ? " (+ optional Secret)" : ""} on your phone to send straight to this TV</div>
               <div className="mono pt-0.5 text-[0.74rem] text-muted">{guideUrl}</div>
             </div>
           </div>
@@ -531,12 +549,22 @@ function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: (
         )}
 
         <div>
-          <span className="mb-1 block text-[0.8rem] text-muted">Authorized Redirect URI (copy into your OAuth app)</span>
+          <span className="mb-1 block text-[0.8rem] text-muted">Authorized Redirect URI (copy into your OAuth app — NO query string)</span>
           <div className="flex items-center gap-2">
             <input className="input mono min-w-0 flex-1 text-[0.8rem]" dir="ltr" readOnly value={redirectUri} />
             <Btn sm onClick={copyUri}>{copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}</Btn>
           </div>
         </div>
+
+        <label className="block">
+          <span className="mb-1 block text-[0.8rem] text-muted">Account Name (optional — e.g. Personal, Movies, Work)</span>
+          <input
+            className="input w-full"
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder={`${meta.label} Personal`}
+          />
+        </label>
 
         <label className="block">
           <span className="mb-1 block text-[0.8rem] text-muted">{meta.label} OAuth Client ID</span>
@@ -545,9 +573,22 @@ function OAuthModal({ provider, onClose }: { provider: OAuthProvider; onClose: (
             dir="ltr"
             value={clientId}
             onChange={(e) => setClientId(e.target.value)}
-            placeholder="Paste your OAuth Client ID (stored in localStorage)"
+            placeholder="Paste Client ID (or send from phone via QR above)"
           />
         </label>
+
+        {provider === "gdrive" && (
+          <label className="block">
+            <span className="mb-1 block text-[0.8rem] text-muted">Google Client Secret (optional)</span>
+            <input
+              className="input mono w-full"
+              dir="ltr"
+              value={clientSecret}
+              onChange={(e) => setClientSecret(e.target.value)}
+              placeholder="Leave blank for instant sign-in, or paste Client Secret for permanent auto-refresh"
+            />
+          </label>
+        )}
 
         {device && (
           <div className="flex items-center gap-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-3">
@@ -615,21 +656,52 @@ function LanCloud() {
   const cs = cloudStore.use();
   vfsStore.use();
   const [webdavOpen, setWebdavOpen] = useState(false);
-  const [oauthOpen, setOauthOpen] = useState<OAuthProvider | null>(null);
+  const [modal, setModal] = useState<null | { provider: OAuthProvider; account?: CloudAccount }>(null);
+  const [openProviders, setOpenProviders] = useState<Record<OAuthProvider, boolean>>({
+    gdrive: true,
+    onedrive: true,
+    dropbox: true,
+  });
+  const [openAccountId, setOpenAccountId] = useState<string | null>(null);
+  const [previewEntries, setPreviewEntries] = useState<Record<string, CloudEntry[]>>({});
+  const [loadingAcct, setLoadingAcct] = useState<string | null>(null);
 
   useEffect(() => {
-    const onDone = () => setOauthOpen(null);
+    const onDone = (e: Event) => {
+      const d = (e as CustomEvent<{ provider: OAuthProvider; accountId: string }>).detail;
+      setModal(null);
+      if (d?.provider) setOpenProviders((p) => ({ ...p, [d.provider]: true }));
+      if (d?.accountId) setOpenAccountId(d.accountId);
+    };
     window.addEventListener("omnivault-oauth-done", onDone);
     return () => window.removeEventListener("omnivault-oauth-done", onDone);
   }, []);
 
-  const openOAuthDrive = (p: OAuthProvider) => {
-    const label = OAUTH_META[p].label;
+  const toggleExpandAccount = async (acct: CloudAccount) => {
+    if (openAccountId === acct.id) {
+      setOpenAccountId(null);
+      return;
+    }
+    setOpenAccountId(acct.id);
+    if (isAccountAuthed(acct) && !previewEntries[acct.id]) {
+      setLoadingAcct(acct.id);
+      try {
+        const items = await listCloudFolder(acct.provider, acct.id, acct.provider === "dropbox" ? "" : "root");
+        setPreviewEntries((prev) => ({ ...prev, [acct.id]: items.slice(0, 8) }));
+      } catch (err) {
+        toast(`${acct.label}: ${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setLoadingAcct(null);
+      }
+    }
+  };
+
+  const openAccountInFiles = (acct: CloudAccount) => {
     const mountId = ensureCloudMount({
-      cloudProvider: p,
-      cloudId: `oauth:${p}`,
-      name: `${label} (Live)`,
-      rootPath: p === "dropbox" ? "" : "root",
+      cloudProvider: acct.provider,
+      cloudId: acct.id,
+      name: `${OAUTH_META[acct.provider].shortLabel} · ${acct.email || acct.label}`,
+      rootPath: acct.provider === "dropbox" ? "" : "root",
     });
     go("Files", { dir: mountId });
   };
@@ -643,12 +715,6 @@ function LanCloud() {
       rootHref: url,
     });
     go("Files", { dir: mountId });
-  };
-
-  const signOutOAuth = (p: OAuthProvider) => {
-    clearOAuthToken(p);
-    removeCloudMount(`oauth:${p}`);
-    toast(`Signed out of ${OAUTH_META[p].label}`);
   };
 
   const deleteWebDav = (id: string, displayName: string) => {
@@ -692,43 +758,116 @@ function LanCloud() {
 
       <div className="card flex min-h-0 flex-col p-4">
         <div className="mb-2 flex items-center justify-between">
-          <div className="flex items-center gap-2 text-[1.21rem] font-bold"><Cloud size={18} /> Cloud Drives (OAuth 2.0)</div>
+          <div className="flex items-center gap-2 text-[1.21rem] font-bold">
+            <Cloud size={18} /> Cloud Drives ({cs.accounts.length})
+          </div>
         </div>
-        <div className="min-h-0 flex-1 space-y-1.5 overflow-auto">
+        <div className="min-h-0 flex-1 space-y-2 overflow-auto">
           {OAUTH_PROVIDERS.map((p) => {
             const meta = OAUTH_META[p];
-            const authed = Boolean(getOAuthToken(p));
-            const configured = Boolean(getOAuthClientId(p));
+            const list = cs.accounts.filter((a) => a.provider === p);
+            const expanded = openProviders[p];
             return (
-              <div key={p} className="flex items-center gap-1.5">
-                <button
-                  className="f-row flex min-w-0 flex-1 items-center gap-3 rounded-xl px-3 py-2.5 text-start"
-                  onClick={() => (authed ? openOAuthDrive(p) : setOauthOpen(p))}
-                >
-                  <span className={`h-2 w-2 shrink-0 rounded-full ${authed ? "bg-emerald-400" : "bg-muted"}`} />
-                  <span className="min-w-0 flex-1">
-                    <span className="flex items-center gap-2 text-[0.98rem] font-semibold">
-                      <span>{meta.label}</span>
-                      {authed ? (
-                        <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[0.68rem] font-semibold uppercase text-emerald-300">Live</span>
-                      ) : (
-                        <span className="rounded-full bg-fill px-2 py-0.5 text-[0.68rem] font-semibold uppercase text-muted">
-                          {configured ? "Ready" : "OAuth"}
-                        </span>
-                      )}
+              <div key={p} className="rounded-xl border border-line/80 bg-fill/25">
+                <div className="flex items-center gap-2 px-3 py-2">
+                  <button
+                    className="f-row flex min-w-0 flex-1 items-center gap-2 rounded-lg px-1.5 py-1 text-start"
+                    onClick={() => setOpenProviders((prev) => ({ ...prev, [p]: !prev[p] }))}
+                  >
+                    <span className="text-muted">{expanded ? "▾" : "▸"}</span>
+                    <span className="font-semibold">{meta.label}</span>
+                    <span className="rounded-full bg-fill px-2 py-0.5 text-[0.7rem] text-muted">
+                      {list.length} {list.length === 1 ? "account" : "accounts"}
                     </span>
-                    <span className="block truncate text-[0.76rem] text-muted">
-                      {authed ? "Authenticated — click to browse live files" : configured ? "Client ID configured — click to sign in" : "BYO OAuth Client ID (zero hardcoded secrets)"}
-                    </span>
-                  </span>
-                  <span className="shrink-0 text-[0.84rem] text-muted">
-                    {authed ? "Open ›" : configured ? "Sign in" : "Setup OAuth"}
-                  </span>
-                </button>
-                {authed && (
-                  <Btn sm aria-label={`Sign out ${meta.label}`} title="Sign out" onClick={() => signOutOAuth(p)}>
-                    <LogOut size={12} />
+                  </button>
+                  <Btn sm kind="primary" onClick={() => setModal({ provider: p })}>
+                    <Plus size={12} /> Add
                   </Btn>
+                </div>
+
+                {expanded && (
+                  <div className="space-y-1 border-t border-line/60 px-2.5 py-2">
+                    {list.map((acct) => {
+                      const authed = isAccountAuthed(acct);
+                      const acctOpen = openAccountId === acct.id;
+                      const items = previewEntries[acct.id] ?? [];
+                      return (
+                        <div key={acct.id} className="rounded-xl bg-canvas/50">
+                          <div className="flex items-center gap-1.5 p-1">
+                            <button
+                              className="f-row flex min-w-0 flex-1 items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-start"
+                              onClick={() => void toggleExpandAccount(acct)}
+                            >
+                              <span className={`h-2 w-2 shrink-0 rounded-full ${authed ? "bg-emerald-400" : "bg-amber-400"}`} />
+                              <span className="min-w-0 flex-1">
+                                <span className="block truncate text-[0.9rem] font-semibold">
+                                  {acct.email || acct.label}
+                                </span>
+                                <span className="block truncate text-[0.72rem] text-muted">
+                                  {authed ? "Connected · click to expand" : "Added · click Sign in to connect"}
+                                </span>
+                              </span>
+                              <span className="text-[0.8rem] text-muted">{acctOpen ? "▾" : "▸"}</span>
+                            </button>
+                            {authed ? (
+                              <Btn sm kind="solid" onClick={() => openAccountInFiles(acct)}>Open ›</Btn>
+                            ) : (
+                              <Btn sm kind="solid" onClick={() => setModal({ provider: p, account: acct })}>Sign in</Btn>
+                            )}
+                          </div>
+
+                          {acctOpen && (
+                            <div className="space-y-2 border-t border-line/50 px-3 py-2 text-[0.78rem]">
+                              <div className="mono truncate text-muted">
+                                Client ID: {acct.clientId.slice(0, 28)}…
+                              </div>
+                              <div className="flex flex-wrap gap-1.5">
+                                {authed && <Btn sm kind="primary" onClick={() => openAccountInFiles(acct)}>Browse All Files</Btn>}
+                                <Btn sm onClick={() => setModal({ provider: p, account: acct })}>
+                                  {authed ? "Edit / Re-sign in" : "Sign in"}
+                                </Btn>
+                                {authed && (
+                                  <Btn sm onClick={() => { signOutAccount(acct.id); removeCloudMount(acct.id); toast(`Signed out ${acct.label}`); }}>
+                                    <LogOut size={12} /> Sign out
+                                  </Btn>
+                                )}
+                                <Btn sm onClick={() => { removeCloudAccount(acct.id); removeCloudMount(acct.id); toast(`Removed ${acct.label}`); }}>
+                                  <Trash2 size={12} /> Remove
+                                </Btn>
+                              </div>
+                              {authed && (
+                                <div className="rounded-lg bg-fill/35 p-2">
+                                  {loadingAcct === acct.id ? (
+                                    <div className="text-muted">Loading root folders…</div>
+                                  ) : items.length ? (
+                                    <div className="grid grid-cols-2 gap-1">
+                                      {items.map((it) => (
+                                        <button
+                                          key={it.path}
+                                          className="f-row truncate rounded px-2 py-1 text-start text-ink2"
+                                          onClick={() => openAccountInFiles(acct)}
+                                        >
+                                          {it.dir ? "📁 " : "📄 "}
+                                          {it.name}
+                                        </button>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <div className="text-muted">Drive is empty (or tap Browse All Files).</div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                    {!list.length && (
+                      <div className="px-2 py-1.5 text-[0.78rem] text-muted">
+                        No {meta.label} accounts added yet — click <b>+ Add</b>.
+                      </div>
+                    )}
+                  </div>
                 )}
               </div>
             );
@@ -737,7 +876,7 @@ function LanCloud() {
       </div>
 
       {webdavOpen && <WebDavModal onClose={() => setWebdavOpen(false)} />}
-      {oauthOpen && <OAuthModal provider={oauthOpen} onClose={() => setOauthOpen(null)} />}
+      {modal && <OAuthModal provider={modal.provider} account={modal.account} onClose={() => setModal(null)} />}
     </div>
   );
 }

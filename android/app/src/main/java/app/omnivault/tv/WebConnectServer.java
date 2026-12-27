@@ -53,8 +53,8 @@ public class WebConnectServer {
 
     public interface Callback {
         void onFileUploaded(String filename, long size, String absolutePath);
-        void onOAuthCallback(String provider, String accessToken, String code);
-        void onCloudClientIdReceived(String provider, String clientId);
+        void onOAuthCallback(String provider, String accountId, String accessToken, String code);
+        void onCloudClientIdReceived(String provider, String clientId, String clientSecret, String label);
         void onServerStopped(String reason);
     }
 
@@ -304,7 +304,7 @@ public class WebConnectServer {
                 return;
             }
 
-            if ("GET".equals(method) && "/oauth-callback".equals(path)) {
+            if ("GET".equals(method) && ("/oauth-callback".equals(path) || path.startsWith("/oauth-callback/"))) {
                 touchActivity();
                 String html = buildOAuthCallbackHtml();
                 sendResponse(out, 200, "OK", "text/html; charset=utf-8", html.getBytes(StandardCharsets.UTF_8));
@@ -561,6 +561,7 @@ public class WebConnectServer {
         byte[] body = readExactBytes(in, contentLength, 64 * 1024);
         JSONObject json = new JSONObject(new String(body, StandardCharsets.UTF_8));
         String provider = json.optString("provider", "");
+        String accountId = json.optString("accountId", "");
         String accessToken = json.optString("accessToken", "");
         String code = json.optString("code", "");
 
@@ -571,7 +572,7 @@ public class WebConnectServer {
 
         touchActivity();
         if (callback != null) {
-            callback.onOAuthCallback(provider, accessToken, code);
+            callback.onOAuthCallback(provider, accountId, accessToken, code);
         }
         sendJson(out, 200, "OK", "{\"ok\":true}");
     }
@@ -974,12 +975,16 @@ public class WebConnectServer {
                 + "var qs=new URLSearchParams(window.location.search||'');"
                 + "var token=hash.get('access_token')||qs.get('access_token')||'';"
                 + "var code=qs.get('code')||'';"
-                + "var provider=qs.get('oauth_provider')||qs.get('provider')||hash.get('state')||qs.get('state')||'';"
+                + "var state=hash.get('state')||qs.get('state')||'';"
+                + "var sp=state.split('|');"
+                + "var pathPart=(window.location.pathname||'').replace(/^\\/oauth-callback\\/?/,'').split('/')[0];"
+                + "var provider=pathPart||qs.get('oauth_provider')||sp[0]||'';"
+                + "var accountId=sp[1]||'';"
                 + "var err=qs.get('error')||hash.get('error')||'';"
                 + "var h=document.getElementById('h'),p=document.getElementById('p');"
                 + "if(err){h.textContent='Sign-in cancelled';p.textContent=err;return;}"
                 + "if(!token&&!code){h.textContent='No token received';p.textContent='Return to OmniVault and try again.';return;}"
-                + "fetch('/oauth-token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:provider,accessToken:token,code:code})})"
+                + "fetch('/oauth-token',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:provider,accountId:accountId,accessToken:token,code:code})})"
                 + ".then(function(r){if(r.ok){h.textContent='Signed in!';p.textContent='Returning to OmniVault\\u2026';setTimeout(function(){window.close();},900);}else{h.textContent='Sign-in failed';p.textContent='Server rejected callback.';}})"
                 + ".catch(function(){h.textContent='Connection lost';p.textContent='Return to OmniVault and retry.';});"
                 + "})();"
@@ -1005,19 +1010,21 @@ public class WebConnectServer {
         JSONObject json = new JSONObject(new String(body, StandardCharsets.UTF_8));
         String provider = json.optString("provider", "").trim();
         String clientId = json.optString("clientId", "").trim();
+        String clientSecret = json.optString("clientSecret", "").trim();
+        String label = json.optString("label", "").trim();
         if ((!"gdrive".equals(provider) && !"onedrive".equals(provider) && !"dropbox".equals(provider)) || clientId.isEmpty()) {
             sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Missing provider or Client ID\"}");
             return;
         }
         touchActivity();
         if (callback != null) {
-            callback.onCloudClientIdReceived(provider, clientId);
+            callback.onCloudClientIdReceived(provider, clientId, clientSecret, label);
         }
         sendJson(out, 200, "OK", "{\"ok\":true}");
     }
 
     private static String buildCloudPrompt(String provider, int port) {
-        String redirect = "http://127.0.0.1:" + port + "/oauth-callback?oauth_provider=" + provider;
+        String redirect = "http://127.0.0.1:" + port + "/oauth-callback/" + provider;
         if ("onedrive".equals(provider)) {
             return "Act as a patient, friendly tech helper. Assume I know NOTHING about technology, coding, APIs, or developer websites. Explain everything in plain, simple everyday English with zero jargon.\n\n"
                     + "Help me get a FREE Microsoft OneDrive Client ID so I can connect my OneDrive to my TV app (OmniVault TV).\n\n"
@@ -1063,7 +1070,7 @@ public class WebConnectServer {
                 + "1. Give ONLY ONE tiny step at a time (1-2 sentences max).\n"
                 + "2. Tell me the exact button or menu text to tap/click.\n"
                 + "3. Wait for me to reply 'done' before giving the next step.\n"
-                + "4. At the end, show me how to copy my Client ID (ends with .apps.googleusercontent.com).\n\n"
+                + "4. At the end, show me how to copy BOTH my Client ID (ends with .apps.googleusercontent.com) AND my Client secret (optional, keeps me logged in forever).\n\n"
                 + "Start with Step 1 now.";
     }
 
@@ -1108,8 +1115,10 @@ public class WebConnectServer {
                 + "<div class='card'>"
                 + "<h2>Step 5: Send Client ID to Your TV</h2>"
                 + "<p class='sub'>Once ChatGPT or Gemini gives you your Client ID, paste it here to send straight to OmniVault TV:</p>"
+                + "<input id='lbl' type='text' placeholder='Account name (optional, e.g. Personal)' autocomplete='off'>"
                 + "<input id='cid' type='text' placeholder='Paste your " + label + " Client ID here' autocomplete='off' spellcheck='false'>"
-                + "<button id='sendBtn' class='btn primary' type='button'>Send Client ID to TV</button>"
+                + ("gdrive".equals(provider) ? "<input id='csec' type='text' placeholder='Google Client Secret (optional — keeps login permanent)' autocomplete='off' spellcheck='false'>" : "")
+                + "<button id='sendBtn' class='btn primary' type='button'>Send Account to TV</button>"
                 + "<div id='status' class='msg'></div>"
                 + "</div></div>"
                 + "<script>"
@@ -1135,10 +1144,13 @@ public class WebConnectServer {
                 + "};"
                 + "document.getElementById('sendBtn').onclick=function(){"
                 + " var v=(document.getElementById('cid').value||'').trim();"
+                + " var lbl=(document.getElementById('lbl').value||'').trim();"
+                + " var secEl=document.getElementById('csec');"
+                + " var sec=secEl?(secEl.value||'').trim():'';"
                 + " var st=document.getElementById('status');"
                 + " if(!v){st.textContent='Paste your Client ID first.';return;}"
                 + " st.textContent='Sending to TV...';"
-                + " fetch('/cloud-client-id',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:PROVIDER,clientId:v})})"
+                + " fetch('/cloud-client-id',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({provider:PROVIDER,clientId:v,clientSecret:sec,label:lbl})})"
                 + " .then(function(r){return r.json();})"
                 + " .then(function(d){"
                 + " if(d&&d.ok){st.style.color='#4ADE80';st.textContent='Sent! Look at your TV screen and tap Sign In.';}"

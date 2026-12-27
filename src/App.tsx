@@ -19,7 +19,20 @@ import { go, type Tab, toast, ui } from "@/lib/store";
 import { cssVars, theme } from "@/lib/theme";
 import { getPermissions, isNativeRuntime, requestNativePermissions } from "@/lib/native";
 import { ensureCloudMount, get, ingestFiles, loadCloudDir, loadNativeDirAsync, refreshNativeStorage } from "@/lib/vfs";
-import { exchangeOAuthCode, getCloudDisplayName, OAUTH_META, parseOAuthCallback, saveOAuthToken, setOAuthClientId, type OAuthProvider } from "@/lib/cloud";
+import {
+  cloudStore,
+  exchangeAccountOAuthCode,
+  fetchAccountProfile,
+  getAccount,
+  getAccountsByProvider,
+  getCloudDisplayName,
+  isAccountAuthed,
+  OAUTH_META,
+  parseOAuthCallback,
+  saveAccountToken,
+  upsertCloudAccount,
+  type OAuthProvider,
+} from "@/lib/cloud";
 import { kindOf } from "@/lib/util";
 import { JobsPanel } from "@/files/jobs";
 import { openItem } from "@/media/engine";
@@ -228,36 +241,63 @@ export default function App() {
     };
   }, []);
 
+  // Auto-mount all saved signed-in cloud accounts on startup
+  useEffect(() => {
+    for (const acct of cloudStore.get().accounts) {
+      if (isAccountAuthed(acct)) {
+        ensureCloudMount({
+          cloudProvider: acct.provider,
+          cloudId: acct.id,
+          name: `${OAUTH_META[acct.provider].shortLabel} · ${acct.email || acct.label}`,
+          rootPath: acct.provider === "dropbox" ? "" : "root",
+        });
+      }
+    }
+  }, []);
+
   // OAuth 2.0 callback handler (popup postMessage + native PKCE loopback bridge)
   useEffect(() => {
-    const completeOAuth = async (provider: OAuthProvider, accessToken?: string, expiresIn?: number, code?: string, error?: string) => {
+    const completeOAuth = async (
+      provider: OAuthProvider,
+      accountId: string,
+      accessToken?: string,
+      expiresIn?: number,
+      code?: string,
+      error?: string,
+    ) => {
       const label = OAUTH_META[provider]?.label ?? getCloudDisplayName(provider);
       if (error) {
         toast(`${label} sign-in cancelled or failed: ${error}`);
         return;
       }
+      const target = getAccount(accountId) ?? getAccountsByProvider(provider).slice(-1)[0];
+      if (!target) {
+        toast(`No ${label} account found to link.`);
+        return;
+      }
       if (accessToken) {
-        saveOAuthToken(provider, accessToken, expiresIn);
+        const profile = await fetchAccountProfile(provider, accessToken).catch(() => undefined);
+        saveAccountToken(target.id, accessToken, expiresIn, undefined, profile);
       } else if (code) {
         try {
           toast(`Completing ${label} sign-in…`);
-          await exchangeOAuthCode(provider, code);
+          await exchangeAccountOAuthCode(target.id, code);
         } catch (err) {
-          toast(`${label} token exchange failed: ${err instanceof Error ? err.message : String(err)}`);
+          toast(`${label} sign-in failed: ${err instanceof Error ? err.message : String(err)}`);
           return;
         }
       } else {
         return;
       }
+      const fresh = getAccount(target.id)!;
       const mountId = ensureCloudMount({
         cloudProvider: provider,
-        cloudId: `oauth:${provider}`,
-        name: `${label} (Live)`,
+        cloudId: fresh.id,
+        name: `${OAUTH_META[provider].shortLabel} · ${fresh.email || fresh.label}`,
         rootPath: provider === "dropbox" ? "" : "root",
       });
-      toast(`${label} connected — loading files…`);
-      window.dispatchEvent(new CustomEvent("omnivault-oauth-done", { detail: { provider, mountId } }));
-      go("Files", { dir: mountId });
+      toast(`${fresh.email || fresh.label} connected!`);
+      window.dispatchEvent(new CustomEvent("omnivault-oauth-done", { detail: { provider, accountId: fresh.id, mountId } }));
       try {
         await loadCloudDir(mountId);
       } catch (err) {
@@ -274,6 +314,7 @@ export default function App() {
             {
               type: "omnivault-oauth",
               provider: cb.provider,
+              accountId: cb.accountId,
               accessToken: cb.accessToken,
               expiresIn: cb.expiresIn,
               code: cb.code,
@@ -287,8 +328,8 @@ export default function App() {
           /* fall through to same-window completion */
         }
       }
-      window.history.replaceState({}, "", window.location.pathname);
-      void completeOAuth(cb.provider, cb.accessToken, cb.expiresIn, cb.code, cb.error);
+      window.history.replaceState({}, "", "/");
+      void completeOAuth(cb.provider, cb.accountId, cb.accessToken, cb.expiresIn, cb.code, cb.error);
     }
 
     const onMessage = (e: MessageEvent) => {
@@ -296,6 +337,7 @@ export default function App() {
       const d = e.data as {
         type?: string;
         provider?: string;
+        accountId?: string;
         accessToken?: string;
         expiresIn?: number;
         code?: string;
@@ -303,20 +345,20 @@ export default function App() {
       } | null;
       if (!d || d.type !== "omnivault-oauth") return;
       if (d.provider !== "gdrive" && d.provider !== "onedrive" && d.provider !== "dropbox") return;
-      void completeOAuth(d.provider, d.accessToken, d.expiresIn, d.code, d.error);
+      void completeOAuth(d.provider, d.accountId || "", d.accessToken, d.expiresIn, d.code, d.error);
     };
 
     window.addEventListener("message", onMessage);
-    window.__onNativeOAuth = (provider: string, accessToken: string, code?: string) => {
+    window.__onNativeOAuth = (provider: string, accountId: string, accessToken: string, code?: string) => {
       if (provider === "gdrive" || provider === "onedrive" || provider === "dropbox") {
-        void completeOAuth(provider, accessToken || undefined, undefined, code || undefined);
+        void completeOAuth(provider, accountId || "", accessToken || undefined, undefined, code || undefined);
       }
     };
-    window.__onNativeCloudClientId = (provider: string, cid: string) => {
+    window.__onNativeCloudClientId = (provider: string, cid: string, csec?: string, lbl?: string) => {
       if (provider !== "gdrive" && provider !== "onedrive" && provider !== "dropbox") return;
-      setOAuthClientId(provider, cid);
-      toast(`${OAUTH_META[provider].label} Client ID received from phone — click Sign in!`);
-      window.dispatchEvent(new CustomEvent("omnivault-clientid-received", { detail: { provider, clientId: cid } }));
+      const acct = upsertCloudAccount({ provider, clientId: cid, clientSecret: csec, label: lbl });
+      toast(`${acct.label} added! Click Sign in to connect.`);
+      window.dispatchEvent(new CustomEvent("omnivault-clientid-received", { detail: { provider, account: acct } }));
     };
     return () => {
       window.removeEventListener("message", onMessage);

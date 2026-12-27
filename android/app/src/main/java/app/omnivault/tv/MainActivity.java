@@ -139,13 +139,15 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void onOAuthCallback(String provider, String accessToken, String code) {
-                final String cleanProvider = provider != null && provider.contains(":") ? provider.split(":")[0] : (provider != null ? provider : "");
+            public void onOAuthCallback(String provider, String accountId, String accessToken, String code) {
+                final String cleanProvider = provider != null && provider.contains("|") ? provider.split("\\|")[0]
+                        : (provider != null && provider.contains(":") ? provider.split(":")[0] : (provider != null ? provider : ""));
                 runOnUiThread(() -> {
                     if (webView != null) {
                         String js = "window.__OMNIVAULT_NATIVE__=true;"
                                 + "window.__onNativeOAuth && window.__onNativeOAuth("
                                 + JSONObject.quote(cleanProvider) + ","
+                                + JSONObject.quote(accountId != null ? accountId : "") + ","
                                 + JSONObject.quote(accessToken != null ? accessToken : "") + ","
                                 + JSONObject.quote(code != null ? code : "") + ");";
                         webView.evaluateJavascript(js, null);
@@ -157,15 +159,17 @@ public class MainActivity extends Activity {
             }
 
             @Override
-            public void onCloudClientIdReceived(String provider, String clientId) {
+            public void onCloudClientIdReceived(String provider, String clientId, String clientSecret, String label) {
                 runOnUiThread(() -> {
                     if (webView != null) {
                         String js = "window.__onNativeCloudClientId && window.__onNativeCloudClientId("
                                 + JSONObject.quote(provider) + ","
-                                + JSONObject.quote(clientId) + ");";
+                                + JSONObject.quote(clientId) + ","
+                                + JSONObject.quote(clientSecret != null ? clientSecret : "") + ","
+                                + JSONObject.quote(label != null ? label : "") + ");";
                         webView.evaluateJavascript(js, null);
                     }
-                    Toast.makeText(MainActivity.this, "Client ID received from phone!", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(MainActivity.this, "Account added from phone!", Toast.LENGTH_SHORT).show();
                 });
             }
 
@@ -1422,7 +1426,7 @@ public class MainActivity extends Activity {
         });
     }
 
-    static void notifyNativeOAuth(final String provider, final String accessToken) {
+    static void notifyNativeOAuth(final String provider, final String accountId, final String accessToken, final String code) {
         final MainActivity activity = activeInstance.get();
         if (activity == null) return;
         activity.runOnUiThread(() -> {
@@ -1431,7 +1435,9 @@ public class MainActivity extends Activity {
                     + "if(typeof window.__onNativeOAuth==='function'){"
                     + "window.__onNativeOAuth("
                     + JSONObject.quote(provider != null ? provider : "") + ","
-                    + JSONObject.quote(accessToken != null ? accessToken : "")
+                    + JSONObject.quote(accountId != null ? accountId : "") + ","
+                    + JSONObject.quote(accessToken != null ? accessToken : "") + ","
+                    + JSONObject.quote(code != null ? code : "")
                     + ");}";
             activity.webView.evaluateJavascript(js, null);
         });

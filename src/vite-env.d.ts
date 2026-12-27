@@ -15,8 +15,8 @@ interface ImportMeta {
 interface Window {
   __OMNIVAULT_NATIVE__?: boolean;
   __onNativeUpload?: (name: string, size: number, path?: string) => void;
-  __onNativeOAuth?: (provider: string, accessToken: string, code?: string) => void;
-  __onNativeCloudClientId?: (provider: string, clientId: string) => void;
+  __onNativeOAuth?: (provider: string, accountId: string, accessToken: string, code?: string) => void;
+  __onNativeCloudClientId?: (provider: string, clientId: string, clientSecret?: string, label?: string) => void;
   __onNativeDownload?: (name: string, size: number, url: string) => void;
   __onCloudProgress?: (jobId: string, done: number, total: number) => void;
   __onPermissionsUpdated?: (json: string) => void;
