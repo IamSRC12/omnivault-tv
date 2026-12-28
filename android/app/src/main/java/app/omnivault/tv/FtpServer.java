@@ -176,7 +176,10 @@ public class FtpServer {
 
     private File resolveSafe(String cwd, String arg) {
         try {
-            String raw = (arg == null || arg.isEmpty()) ? cwd : arg;
+            String raw = (arg == null || arg.isEmpty()) ? cwd : arg.trim();
+            if (raw.length() >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+                raw = raw.substring(1, raw.length() - 1);
+            }
             String joined;
             if (raw.startsWith("/")) {
                 joined = raw;
@@ -216,6 +219,7 @@ public class FtpServer {
         private String pendingUser = "";
         private boolean authed = false;
         private File renameFrom = null;
+        private long restOffset = 0L;
 
         Session(Socket ctrl) {
             this.ctrl = ctrl;
@@ -306,12 +310,15 @@ public class FtpServer {
                     out.write(" SIZE\r\n");
                     out.write(" MDTM\r\n");
                     out.write(" MLSD\r\n");
+                    out.write(" MLST type*;size*;modify*;perm*;\r\n");
                     out.write(" PASV\r\n");
+                    out.write(" EPSV\r\n");
+                    out.write(" REST STREAM\r\n");
                     out.write("211 End\r\n");
                     out.flush();
                     return true;
                 case "OPTS":
-                    reply(200, "UTF8 set to on");
+                    reply(200, arg.toUpperCase(Locale.US).startsWith("UTF8") ? "UTF8 set to on" : "OK");
                     return true;
                 case "TYPE":
                 case "MODE":
@@ -381,6 +388,36 @@ public class FtpServer {
                     pasvSocket = new ServerSocket(0, 4, new InetSocketAddress("0.0.0.0", 0).getAddress());
                     int dp = pasvSocket.getLocalPort();
                     reply(229, "Entering Extended Passive Mode (|||" + dp + "|)");
+                    return true;
+                }
+                case "REST": {
+                    try {
+                        restOffset = Math.max(0L, Long.parseLong(arg.trim()));
+                        reply(350, "Restarting at " + restOffset);
+                    } catch (NumberFormatException e) {
+                        restOffset = 0L;
+                        reply(501, "Invalid restart position");
+                    }
+                    return true;
+                }
+                case "MLST": {
+                    File f = resolveSafe(cwd, arg);
+                    if (f == null || !f.exists()) {
+                        reply(550, "File not found");
+                        return true;
+                    }
+                    SimpleDateFormat mlsdFmt = new SimpleDateFormat("yyyyMMddHHmmss", Locale.US);
+                    mlsdFmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+                    String permFact = f.isDirectory() ? "elradfmw" : "adfrw";
+                    String entry = " type=" + (f.isDirectory() ? "dir" : "file")
+                            + ";size=" + (f.isDirectory() ? 0 : f.length())
+                            + ";modify=" + mlsdFmt.format(new Date(f.lastModified()))
+                            + ";perm=" + permFact
+                            + "; " + toVirtualPath(f);
+                    out.write("250-Listing\r\n");
+                    out.write(entry + "\r\n");
+                    out.write("250 End\r\n");
+                    out.flush();
                     return true;
                 }
                 case "LIST":
@@ -502,12 +539,15 @@ public class FtpServer {
                         if ("NLST".equals(cmd)) {
                             dw.write(f.getName() + "\r\n");
                         } else if ("MLSD".equals(cmd)) {
+                            String permFact = f.isDirectory() ? "elradfmw" : "adfrw";
                             dw.write("type=" + (f.isDirectory() ? "dir" : "file")
                                     + ";size=" + (f.isDirectory() ? 0 : f.length())
                                     + ";modify=" + mlsdFmt.format(new Date(f.lastModified()))
+                                    + ";perm=" + permFact
                                     + "; " + f.getName() + "\r\n");
                         } else {
-                            String perm = f.isDirectory() ? "drwxr-xr-x" : "-rw-r--r--";
+                            // Full read/write/delete/rename permissions so Windows Explorer & clients never flag read-only
+                            String perm = f.isDirectory() ? "drwxrwxrwx" : "-rw-rw-rw-";
                             String size = String.format(Locale.US, "%12d", f.isDirectory() ? 0 : f.length());
                             String dt = listFmt.format(new Date(f.lastModified()));
                             dw.write(perm + " 1 owner group " + size + " " + dt + " " + f.getName() + "\r\n");
@@ -527,18 +567,29 @@ public class FtpServer {
                 reply(550, "File not found");
                 return;
             }
+            long skip = restOffset;
+            restOffset = 0L;
             reply(150, "Opening binary mode data connection for " + f.getName());
-            try (Socket data = acceptData();
-                 BufferedInputStream fis = new BufferedInputStream(new FileInputStream(f), IO_BUFFER_SIZE)) {
+            try (Socket data = acceptData()) {
                 if (data == null) {
                     reply(425, "Use PASV first");
                     return;
                 }
-                BufferedOutputStream dos = new BufferedOutputStream(data.getOutputStream(), IO_BUFFER_SIZE);
-                byte[] buf = new byte[IO_BUFFER_SIZE];
-                int n;
-                while ((n = fis.read(buf)) > 0) dos.write(buf, 0, n);
-                dos.flush();
+                try (BufferedInputStream fis = new BufferedInputStream(new FileInputStream(f), IO_BUFFER_SIZE)) {
+                    if (skip > 0) {
+                        long remaining = skip;
+                        while (remaining > 0) {
+                            long s = fis.skip(remaining);
+                            if (s <= 0) break;
+                            remaining -= s;
+                        }
+                    }
+                    BufferedOutputStream dos = new BufferedOutputStream(data.getOutputStream(), IO_BUFFER_SIZE);
+                    byte[] buf = new byte[IO_BUFFER_SIZE];
+                    int n;
+                    while ((n = fis.read(buf)) > 0) dos.write(buf, 0, n);
+                    dos.flush();
+                }
                 reply(226, "Transfer complete");
             } catch (IOException e) {
                 reply(426, "Transfer aborted");
@@ -548,27 +599,32 @@ public class FtpServer {
         private void handleStor(String arg, boolean append) throws IOException {
             File f = resolveSafe(cwd, arg);
             if (f == null || (f.exists() && f.isDirectory())) {
+                restOffset = 0L;
                 reply(550, "Invalid destination");
                 return;
             }
+            long resumeAt = restOffset;
+            restOffset = 0L;
             File p = f.getParentFile();
             if (p != null && !p.exists()) p.mkdirs();
             reply(150, "Ok to send data");
             long written = 0L;
-            try (Socket data = acceptData();
-                 BufferedOutputStream fos = new BufferedOutputStream(new FileOutputStream(f, append), IO_BUFFER_SIZE)) {
+            try (Socket data = acceptData()) {
                 if (data == null) {
                     reply(425, "Use PASV first");
                     return;
                 }
-                BufferedInputStream dis = new BufferedInputStream(data.getInputStream(), IO_BUFFER_SIZE);
-                byte[] buf = new byte[IO_BUFFER_SIZE];
-                int n;
-                while ((n = dis.read(buf)) > 0) {
-                    fos.write(buf, 0, n);
-                    written += n;
+                // Accept data socket BEFORE opening FileOutputStream so failed PASV never truncates an existing file
+                try (BufferedOutputStream fos = new BufferedOutputStream(new FileOutputStream(f, append || resumeAt > 0), IO_BUFFER_SIZE)) {
+                    BufferedInputStream dis = new BufferedInputStream(data.getInputStream(), IO_BUFFER_SIZE);
+                    byte[] buf = new byte[IO_BUFFER_SIZE];
+                    int n;
+                    while ((n = dis.read(buf)) > 0) {
+                        fos.write(buf, 0, n);
+                        written += n;
+                    }
+                    fos.flush();
                 }
-                fos.flush();
                 if (callback != null) {
                     callback.onFileUploaded(f.getName(), written, f.getAbsolutePath());
                     callback.onFsChanged("upload", f.getAbsolutePath());
