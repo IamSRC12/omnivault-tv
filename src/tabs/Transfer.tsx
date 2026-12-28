@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { Check, Cloud, Copy, ExternalLink, FolderOpen, Globe, LogOut, Network, PackagePlus, PencilLine, Plus, RefreshCw, Server, Settings2, ShieldCheck, Trash2, Upload, Wifi } from "lucide-react";
 import { Btn, Ltr, Modal, QR, Seg, Toggle } from "@/components/ui";
 import { createStore, go, toast, ui } from "@/lib/store";
-import { nativeInstallApk, promptNativeText } from "@/lib/native";
+import { getPermissions, nativeInstallApk, promptNativeText, requestNativePermissions } from "@/lib/native";
 import { openItem } from "@/media/engine";
 import { installApk } from "@/tabs/Apps";
 import { add, ensureCloudMount, findOrCreateNativeNode, get as getNode, ingestFiles, loadNativeDirAsync, removeCloudMount, uniqueName, vfsStore } from "@/lib/vfs";
@@ -1244,16 +1244,36 @@ const ftpState = createStore({
 function FtpServerPanel() {
   const s = ftpState.use();
   const [copied, setCopied] = useState(false);
+  const [writable, setWritable] = useState(true);
+  const [hasStoragePerm, setHasStoragePerm] = useState(true);
+  const [appliedCfg, setAppliedCfg] = useState(() => ({
+    port: s.port,
+    username: s.username,
+    password: s.password,
+    anonymous: s.anonymous,
+  }));
   const bridge = getNativeBridge();
+  const native = isNativeEnv();
   const hasRealFtp = Boolean(bridge?.startFtpServer);
   const displayUrl = s.url || `ftp://${getLanIp()}:${s.port}`;
+  const isDirty =
+    s.running &&
+    (appliedCfg.port !== s.port ||
+      appliedCfg.username !== s.username ||
+      appliedCfg.password !== s.password ||
+      appliedCfg.anonymous !== s.anonymous);
 
   useEffect(() => {
     const sync = () => {
       try {
+        if (native) {
+          const p = getPermissions();
+          if (p) setHasStoragePerm(Boolean(p.storage));
+        }
         const raw = bridge?.getFtpStatus?.();
         if (!raw) return;
-        const st = JSON.parse(raw) as { running?: boolean; port?: number; clients?: number; url?: string };
+        const st = JSON.parse(raw) as { running?: boolean; port?: number; clients?: number; url?: string; writable?: boolean };
+        if (typeof st.writable === "boolean") setWritable(st.writable);
         ftpState.set({
           running: Boolean(st.running),
           port: st.port || ftpState.get().port,
@@ -1266,7 +1286,7 @@ function FtpServerPanel() {
     };
     sync();
     window.__onFtpEvent = (message: string) => {
-      ftpState.set((st) => ({ logs: [message, ...st.logs].slice(0, 12) }));
+      ftpState.set((st) => ({ logs: [message, ...st.logs].slice(0, 18) }));
       sync();
     };
     const timer = window.setInterval(() => { if (ftpState.get().running) sync(); }, 3000);
@@ -1274,28 +1294,41 @@ function FtpServerPanel() {
       window.clearInterval(timer);
       delete window.__onFtpEvent;
     };
-  }, [bridge]);
+  }, [bridge, native]);
+
+  const startWithCurrentSettings = (restart = false) => {
+    const cur = ftpState.get();
+    if (hasRealFtp) {
+      if (restart) bridge?.stopFtpServer?.();
+      const url = bridge!.startFtpServer!(cur.port, cur.username, cur.password, cur.anonymous);
+      if (!url) {
+        toast("Failed to start FTP server");
+        return;
+      }
+      setAppliedCfg({ port: cur.port, username: cur.username, password: cur.password, anonymous: cur.anonymous });
+      ftpState.set({ running: true, url, logs: [`${restart ? "Restarted" : "Started"} ${url}`, ...cur.logs].slice(0, 18) });
+      toast(`FTP server ${restart ? "restarted" : "live"} at ${url}`);
+    } else {
+      const url = `ftp://127.0.0.1:${cur.port}`;
+      setAppliedCfg({ port: cur.port, username: cur.username, password: cur.password, anonymous: cur.anonymous });
+      ftpState.set({ running: true, url, logs: [`Preview ${restart ? "restarted" : "started"} ${url} (real FTP runs on APK)`, ...cur.logs].slice(0, 18) });
+      toast("FTP preview mode (real server runs inside APK)");
+    }
+  };
 
   const toggle = (on: boolean) => {
     if (on) {
-      if (hasRealFtp) {
-        const url = bridge!.startFtpServer!(s.port, s.username, s.password, s.anonymous);
-        if (!url) {
-          toast("Failed to start FTP server");
-          return;
-        }
-        ftpState.set({ running: true, url, logs: [`Started ${url}`, ...s.logs].slice(0, 12) });
-        toast(`FTP server live at ${url}`);
-      } else {
-        const url = `ftp://127.0.0.1:${s.port}`;
-        ftpState.set({ running: true, url, logs: [`Preview started ${url} (real FTP runs on APK)`, ...s.logs].slice(0, 12) });
-        toast("FTP preview mode (real server runs inside APK)");
-      }
+      startWithCurrentSettings(false);
     } else {
       bridge?.stopFtpServer?.();
-      ftpState.set({ running: false, url: "", clients: 0, logs: ["FTP server stopped", ...s.logs].slice(0, 12) });
+      ftpState.set({ running: false, url: "", clients: 0, logs: ["FTP server stopped", ...s.logs].slice(0, 18) });
       toast("FTP server stopped");
     }
+  };
+
+  const editRemote = async (title: string, val: string, hint: string, apply: (v: string) => void) => {
+    const res = await promptNativeText(title, val, hint);
+    if (res !== null) apply(res.trim());
   };
 
   const copyUrl = () => {
@@ -1329,10 +1362,25 @@ function FtpServerPanel() {
 
   return (
     <div className="grid min-h-0 flex-1 grid-cols-[1fr_1.1fr] gap-5">
-      <div className="card flex flex-col p-6">
+      <div className="card flex flex-col gap-3 p-6">
+        {native && (!hasStoragePerm || !writable) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/45 bg-amber-500/12 px-3.5 py-2.5 text-[0.82rem] text-accent">
+            <span>Storage write permission required — PC cannot move, upload, or delete files until granted.</span>
+            <Btn
+              sm
+              kind="primary"
+              onClick={() => {
+                requestNativePermissions();
+                toast("Opening storage permission prompt…");
+              }}
+            >
+              Grant All Files Access
+            </Btn>
+          </div>
+        )}
         <Toggle
           label="Embedded FTP server"
-          desc={hasRealFtp ? "Passive FTP over Wi-Fi (read/write /storage/emulated/0)" : "Laptop preview — real FTP server runs inside the APK"}
+          desc={hasRealFtp ? "PASV / EPSV / PORT / EPRT over Wi-Fi (read/write /storage/emulated/0)" : "Laptop preview — real FTP server runs inside the APK"}
           on={s.running}
           onChange={toggle}
         />
@@ -1364,52 +1412,104 @@ function FtpServerPanel() {
       </div>
 
       <div className="card flex min-h-0 flex-col gap-3 p-5">
-        <div className="text-[1.15rem] font-bold">FTP Settings & Activity</div>
+        <div className="flex items-center justify-between gap-2">
+          <div className="text-[1.15rem] font-bold">FTP Settings &amp; Activity</div>
+          {isDirty && (
+            <Btn sm kind="primary" onClick={() => startWithCurrentSettings(true)}>
+              <RefreshCw size={13} /> Apply &amp; Restart FTP
+            </Btn>
+          )}
+        </div>
         <div className="grid grid-cols-2 gap-3 text-[0.86rem]">
           <label className="block">
             <span className="mb-1 block text-[0.78rem] text-muted">Port</span>
-            <input
-              className="input mono w-full"
-              dir="ltr"
-              type="number"
-              disabled={s.running}
-              value={s.port}
-              onChange={(e) => ftpState.set({ port: Math.max(1024, Math.min(65520, Number(e.target.value) || 2121)) })}
-            />
+            <div className="flex items-center gap-1.5">
+              <input
+                className="input mono min-w-0 flex-1"
+                dir="ltr"
+                type="number"
+                value={s.port}
+                onChange={(e) => ftpState.set({ port: Math.max(1024, Math.min(65520, Number(e.target.value) || 2121)) })}
+                onKeyDown={(e) => {
+                  if (native && e.key === "Enter") {
+                    e.preventDefault();
+                    void editRemote("FTP Port", String(s.port), "2121", (v) =>
+                      ftpState.set({ port: Math.max(1024, Math.min(65520, Number(v) || 2121)) }),
+                    );
+                  }
+                }}
+              />
+              {native && (
+                <Btn sm aria-label="Edit FTP port" onClick={() => void editRemote("FTP Port", String(s.port), "2121", (v) => ftpState.set({ port: Math.max(1024, Math.min(65520, Number(v) || 2121)) }))}>
+                  <PencilLine size={12} />
+                </Btn>
+              )}
+            </div>
           </label>
           <label className="block">
             <span className="mb-1 block text-[0.78rem] text-muted">Username</span>
-            <input
-              className="input mono w-full"
-              dir="ltr"
-              disabled={s.running}
-              value={s.username}
-              onChange={(e) => ftpState.set({ username: e.target.value })}
-            />
+            <div className="flex items-center gap-1.5">
+              <input
+                className="input mono min-w-0 flex-1"
+                dir="ltr"
+                value={s.username}
+                onChange={(e) => ftpState.set({ username: e.target.value })}
+                onKeyDown={(e) => {
+                  if (native && e.key === "Enter") {
+                    e.preventDefault();
+                    void editRemote("FTP Username", s.username, "tv", (v) => ftpState.set({ username: v || "tv" }));
+                  }
+                }}
+              />
+              {native && (
+                <Btn sm aria-label="Edit FTP username" onClick={() => void editRemote("FTP Username", s.username, "tv", (v) => ftpState.set({ username: v || "tv" }))}>
+                  <PencilLine size={12} />
+                </Btn>
+              )}
+            </div>
           </label>
         </div>
         <label className="block text-[0.86rem]">
           <span className="mb-1 block text-[0.78rem] text-muted">Password (leave blank for no password)</span>
-          <input
-            className="input mono w-full"
-            dir="ltr"
-            type="password"
-            disabled={s.running}
-            value={s.password}
-            onChange={(e) => ftpState.set({ password: e.target.value })}
-            placeholder="Optional password"
-          />
+          <div className="flex items-center gap-1.5">
+            <input
+              className="input mono min-w-0 flex-1"
+              dir="ltr"
+              type="password"
+              value={s.password}
+              onChange={(e) => ftpState.set({ password: e.target.value })}
+              onKeyDown={(e) => {
+                if (native && e.key === "Enter") {
+                  e.preventDefault();
+                  void editRemote("FTP Password", s.password, "Optional password", (v) => ftpState.set({ password: v }));
+                }
+              }}
+              placeholder="Optional password"
+            />
+            {native && (
+              <Btn sm aria-label="Edit FTP password" onClick={() => void editRemote("FTP Password", s.password, "Optional password", (v) => ftpState.set({ password: v }))}>
+                <PencilLine size={12} />
+              </Btn>
+            )}
+          </div>
         </label>
         <Toggle
           label="Allow anonymous login"
           desc="Lets FileZilla / Windows Explorer connect without typing credentials"
           on={s.anonymous}
-          onChange={(v) => !s.running && ftpState.set({ anonymous: v })}
+          onChange={(v) => ftpState.set({ anonymous: v })}
         />
         <div className="min-h-0 flex-1 overflow-auto rounded-xl border border-line bg-black/25 p-3">
-          <div className="mb-1.5 text-[0.74rem] font-semibold uppercase tracking-wider text-muted">Activity Log</div>
+          <div className="mb-1.5 text-[0.74rem] font-semibold uppercase tracking-wider text-muted">Activity &amp; Error Log</div>
           {s.logs.length ? (
-            s.logs.map((l, i) => <div key={i} className="mono text-[0.78rem] text-ink2">• {l}</div>)
+            s.logs.map((l, i) => (
+              <div
+                key={i}
+                className={`mono text-[0.78rem] ${/failed|denied|error|read-only/i.test(l) ? "text-accent" : "text-ink2"}`}
+              >
+                • {l}
+              </div>
+            ))
           ) : (
             <div className="text-[0.82rem] text-muted">No FTP events yet.</div>
           )}

@@ -21,11 +21,13 @@ import android.media.MediaScannerConnection;
 import android.media.session.MediaSession;
 import android.media.session.PlaybackState;
 import android.net.Uri;
+import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.StatFs;
 import android.os.SystemClock;
 import android.provider.MediaStore;
@@ -113,6 +115,8 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> filePathCallback;
     private WebConnectServer webConnectServer;
     private FtpServer ftpServer;
+    private PowerManager.WakeLock ftpWakeLock;
+    private WifiManager.WifiLock ftpWifiLock;
     private MediaSession mediaSession;
     private long lastRootBackMs = 0L;
     private final Handler centerHandler = new Handler(Looper.getMainLooper());
@@ -937,7 +941,11 @@ public class MainActivity extends Activity {
                     }
                 });
             }
-            return ftpServer.start(port > 0 ? port : 2121, username, password, anonymous);
+            String url = ftpServer.start(port > 0 ? port : 2121, username, password, anonymous);
+            if (url != null && !url.isEmpty()) {
+                acquireFtpLocks();
+            }
+            return url;
         }
 
         @JavascriptInterface
@@ -945,6 +953,7 @@ public class MainActivity extends Activity {
             if (ftpServer != null) {
                 ftpServer.stop();
             }
+            releaseFtpLocks();
         }
 
         @JavascriptInterface
@@ -956,6 +965,7 @@ public class MainActivity extends Activity {
                 o.put("running", running);
                 o.put("port", port);
                 o.put("clients", ftpServer != null ? ftpServer.getActiveClients() : 0);
+                o.put("writable", ftpServer != null ? ftpServer.isWritable() : Environment.getExternalStorageDirectory().canWrite());
                 o.put("url", running ? "ftp://" + WebConnectServer.detectLocalIpAddress() + ":" + port : "");
                 o.put("ip", WebConnectServer.detectLocalIpAddress());
                 return o.toString();
@@ -1736,6 +1746,52 @@ public class MainActivity extends Activity {
         startActivity(intent);
     }
 
+    private void acquireFtpLocks() {
+        try {
+            if (ftpWakeLock == null) {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    ftpWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "OmniVault:FtpWakeLock");
+                    ftpWakeLock.setReferenceCounted(false);
+                }
+            }
+            if (ftpWakeLock != null && !ftpWakeLock.isHeld()) {
+                ftpWakeLock.acquire();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "FTP WakeLock acquire failed", e);
+        }
+        try {
+            if (ftpWifiLock == null) {
+                WifiManager wm = (WifiManager) getApplicationContext().getSystemService(Context.WIFI_SERVICE);
+                if (wm != null) {
+                    ftpWifiLock = wm.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "OmniVault:FtpWifiLock");
+                    ftpWifiLock.setReferenceCounted(false);
+                }
+            }
+            if (ftpWifiLock != null && !ftpWifiLock.isHeld()) {
+                ftpWifiLock.acquire();
+            }
+        } catch (Exception e) {
+            Log.w(TAG, "FTP WifiLock acquire failed", e);
+        }
+    }
+
+    private void releaseFtpLocks() {
+        try {
+            if (ftpWakeLock != null && ftpWakeLock.isHeld()) {
+                ftpWakeLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+        try {
+            if (ftpWifiLock != null && ftpWifiLock.isHeld()) {
+                ftpWifiLock.release();
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
     private void launchAuthUrl(String rawUrl) {
         String url = normalizeExternalUrl(rawUrl);
         if (url == null) return;
@@ -2124,6 +2180,7 @@ public class MainActivity extends Activity {
             ftpServer.stop();
             ftpServer = null;
         }
+        releaseFtpLocks();
         if (filePathCallback != null) {
             filePathCallback.onReceiveValue(null);
             filePathCallback = null;

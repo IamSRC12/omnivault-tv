@@ -13,6 +13,8 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
+import java.io.RandomAccessFile;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
@@ -108,8 +110,12 @@ public class FtpServer {
 
         String ip = WebConnectServer.detectLocalIpAddress();
         String url = "ftp://" + ip + ":" + resolved;
-        emit("FTP server started at " + url);
+        emit("FTP server started at " + url + (isWritable() ? " (read/write)" : " (READ-ONLY — grant All Files Access)"));
         return url;
+    }
+
+    public boolean isWritable() {
+        return rootDir != null && rootDir.canWrite();
     }
 
     public synchronized void stop() {
@@ -180,12 +186,14 @@ public class FtpServer {
             if (raw.length() >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
                 raw = raw.substring(1, raw.length() - 1);
             }
+            raw = raw.replace('\\', '/').replaceAll("/+", "/");
             String joined;
             if (raw.startsWith("/")) {
                 joined = raw;
             } else {
                 joined = cwd.endsWith("/") ? cwd + raw : cwd + "/" + raw;
             }
+            joined = joined.replaceAll("/+", "/");
             File rootCanon = rootDir.getCanonicalFile();
             File target = new File(rootCanon, joined).getCanonicalFile();
             String rootPath = rootCanon.getPath();
@@ -215,6 +223,7 @@ public class FtpServer {
         private final Socket ctrl;
         private BufferedWriter out;
         private ServerSocket pasvSocket;
+        private InetSocketAddress activeTarget = null;
         private String cwd = "/";
         private String pendingUser = "";
         private boolean authed = false;
@@ -259,17 +268,46 @@ public class FtpServer {
             }
         }
 
-        private Socket acceptData() throws IOException {
+        private void closeDataEndpoints() {
+            closePasv();
+            activeTarget = null;
+        }
+
+        private Socket openDataSocket() throws IOException {
             ServerSocket ps = this.pasvSocket;
-            if (ps == null) return null;
-            ps.setSoTimeout(30000);
-            try {
-                Socket data = ps.accept();
+            if (ps != null) {
+                ps.setSoTimeout(30000);
+                try {
+                    Socket data = ps.accept();
+                    data.setSoTimeout(60000);
+                    return data;
+                } finally {
+                    closePasv();
+                }
+            }
+            InetSocketAddress target = this.activeTarget;
+            if (target != null) {
+                this.activeTarget = null;
+                Socket data = new Socket();
+                data.connect(target, 15000);
                 data.setSoTimeout(60000);
                 return data;
-            } finally {
-                closePasv();
             }
+            return null;
+        }
+
+        private String detectPasvIp() {
+            try {
+                InetAddress local = ctrl.getLocalAddress();
+                if (local != null && !local.isLoopbackAddress() && !local.isAnyLocalAddress()) {
+                    String host = local.getHostAddress();
+                    if (host != null && host.matches("^\\d{1,3}(\\.\\d{1,3}){3}$")) {
+                        return host;
+                    }
+                }
+            } catch (Exception ignored) {
+            }
+            return WebConnectServer.detectLocalIpAddress();
         }
 
         private boolean handle(String cmd, String arg) throws IOException {
@@ -309,10 +347,13 @@ public class FtpServer {
                     out.write(" UTF8\r\n");
                     out.write(" SIZE\r\n");
                     out.write(" MDTM\r\n");
+                    out.write(" MFMT\r\n");
                     out.write(" MLSD\r\n");
                     out.write(" MLST type*;size*;modify*;perm*;\r\n");
                     out.write(" PASV\r\n");
                     out.write(" EPSV\r\n");
+                    out.write(" PORT\r\n");
+                    out.write(" EPRT\r\n");
                     out.write(" REST STREAM\r\n");
                     out.write("211 End\r\n");
                     out.flush();
@@ -327,8 +368,27 @@ public class FtpServer {
                 case "ALLO":
                     reply(200, "OK");
                     return true;
+                case "SITE":
+                    if (arg.toUpperCase(Locale.US).startsWith("CHMOD")) {
+                        reply(200, "CHMOD OK");
+                    } else {
+                        reply(200, "OK");
+                    }
+                    return true;
+                case "STAT":
+                    if (arg.isEmpty()) {
+                        reply(211, "OmniVault FTP Server ready — " + activeClients.get() + " connected");
+                    } else {
+                        File sf = resolveSafe(cwd, arg);
+                        if (sf != null && sf.exists()) {
+                            reply(211, (sf.isDirectory() ? "DIR " : "FILE ") + sf.getName() + " (" + sf.length() + " B)");
+                        } else {
+                            reply(550, "Not found");
+                        }
+                    }
+                    return true;
                 case "ABOR":
-                    closePasv();
+                    closeDataEndpoints();
                     reply(226, "Abort successful");
                     return true;
                 case "QUIT":
@@ -346,7 +406,8 @@ public class FtpServer {
                 case "XPWD":
                     reply(257, "\"" + cwd + "\" is current directory");
                     return true;
-                case "CWD": {
+                case "CWD":
+                case "XCWD": {
                     File dir = resolveSafe(cwd, arg.isEmpty() ? "/" : arg);
                     if (dir != null && dir.isDirectory()) {
                         cwd = toVirtualPath(dir);
@@ -374,20 +435,76 @@ public class FtpServer {
                     return true;
                 }
                 case "PASV": {
-                    closePasv();
+                    closeDataEndpoints();
                     pasvSocket = new ServerSocket(0, 4, new InetSocketAddress("0.0.0.0", 0).getAddress());
                     int dp = pasvSocket.getLocalPort();
-                    String ip = WebConnectServer.detectLocalIpAddress();
+                    String ip = detectPasvIp();
                     String[] octets = ip.split("\\.");
                     if (octets.length != 4) octets = new String[]{"127", "0", "0", "1"};
                     reply(227, "Entering Passive Mode (" + octets[0] + "," + octets[1] + "," + octets[2] + "," + octets[3] + "," + (dp / 256) + "," + (dp % 256) + ")");
                     return true;
                 }
                 case "EPSV": {
-                    closePasv();
+                    closeDataEndpoints();
                     pasvSocket = new ServerSocket(0, 4, new InetSocketAddress("0.0.0.0", 0).getAddress());
                     int dp = pasvSocket.getLocalPort();
                     reply(229, "Entering Extended Passive Mode (|||" + dp + "|)");
+                    return true;
+                }
+                case "PORT": {
+                    closePasv();
+                    try {
+                        String[] p = arg.split(",");
+                        if (p.length != 6) throw new IllegalArgumentException("Expected 6 numbers");
+                        String ip = p[0].trim() + "." + p[1].trim() + "." + p[2].trim() + "." + p[3].trim();
+                        int port = (Integer.parseInt(p[4].trim()) << 8) + Integer.parseInt(p[5].trim());
+                        activeTarget = new InetSocketAddress(ip, port);
+                        reply(200, "PORT command successful");
+                    } catch (Exception e) {
+                        activeTarget = null;
+                        reply(501, "Invalid PORT arguments");
+                    }
+                    return true;
+                }
+                case "EPRT": {
+                    closePasv();
+                    try {
+                        if (arg.length() < 4) throw new IllegalArgumentException("Too short");
+                        String delim = arg.substring(0, 1);
+                        String[] parts = arg.substring(1).split(java.util.regex.Pattern.quote(delim));
+                        if (parts.length < 3 || !"1".equals(parts[0])) throw new IllegalArgumentException("Only IPv4 supported");
+                        String ip = parts[1].trim();
+                        int port = Integer.parseInt(parts[2].trim());
+                        activeTarget = new InetSocketAddress(ip, port);
+                        reply(200, "EPRT command successful");
+                    } catch (Exception e) {
+                        activeTarget = null;
+                        reply(501, "Invalid EPRT arguments");
+                    }
+                    return true;
+                }
+                case "MFMT": {
+                    int spIdx = arg.indexOf(' ');
+                    if (spIdx > 0) {
+                        String tsStr = arg.substring(0, spIdx).trim();
+                        String pathStr = arg.substring(spIdx + 1).trim();
+                        File mf = resolveSafe(cwd, pathStr);
+                        if (mf != null && mf.exists()) {
+                            try {
+                                SimpleDateFormat fmt = new SimpleDateFormat("yyyyMMddHHmmss", Locale.US);
+                                fmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+                                Date d = fmt.parse(tsStr);
+                                if (d != null) mf.setLastModified(d.getTime());
+                                reply(213, "Modify=" + tsStr + "; " + toVirtualPath(mf));
+                            } catch (Exception e) {
+                                reply(501, "Invalid timestamp");
+                            }
+                        } else {
+                            reply(550, "File not found");
+                        }
+                    } else {
+                        reply(501, "Syntax error in MFMT");
+                    }
                     return true;
                 }
                 case "REST": {
@@ -456,7 +573,11 @@ public class FtpServer {
                         emit("FTP mkdir " + f.getName());
                         if (callback != null) callback.onFsChanged("mkdir", f.getAbsolutePath());
                         reply(257, "\"" + toVirtualPath(f) + "\" created");
-                    } else reply(550, "Could not create directory");
+                    } else {
+                        String reason = f == null ? "invalid path" : "mkdir denied (grant All Files Access)";
+                        emit("FTP MKD failed: " + arg + " — " + reason);
+                        reply(550, "Could not create directory: " + reason);
+                    }
                     return true;
                 }
                 case "RMD":
@@ -471,9 +592,14 @@ public class FtpServer {
                             if (callback != null) callback.onFsChanged("delete", path);
                             reply(250, "Deleted");
                         } else {
-                            reply(550, "Delete failed");
+                            String reason = "canWrite=" + f.canWrite() + " (grant All Files Access)";
+                            emit("FTP delete failed: " + name + " — " + reason);
+                            reply(550, "Delete failed: " + reason);
                         }
-                    } else reply(550, "Delete failed");
+                    } else {
+                        emit("FTP delete failed: " + arg + " — not found");
+                        reply(550, "Delete failed: not found");
+                    }
                     return true;
                 }
                 case "RNFR": {
@@ -483,30 +609,65 @@ public class FtpServer {
                         reply(350, "Ready for destination name");
                     } else {
                         renameFrom = null;
+                        emit("FTP RNFR not found: " + arg);
                         reply(550, "File not found");
                     }
                     return true;
                 }
                 case "RNTO": {
                     File dst = resolveSafe(cwd, arg);
+                    File src = renameFrom;
+                    renameFrom = null;
+                    if (src == null || dst == null) {
+                        String reason = src == null ? "missing RNFR source" : "invalid destination path";
+                        emit("FTP rename failed — " + reason);
+                        reply(550, "Rename failed: " + reason);
+                        return true;
+                    }
                     boolean ok = false;
-                    if (renameFrom != null && dst != null) {
+                    String failReason = "";
+                    try {
                         File parent = dst.getParentFile();
                         if (parent != null && !parent.exists()) parent.mkdirs();
-                        // On Android, File.renameTo fails when overwriting an existing file
-                        if (dst.exists() && dst.isFile() && !renameFrom.getAbsolutePath().equals(dst.getAbsolutePath())) {
-                            dst.delete();
+
+                        String srcPath = src.getCanonicalPath();
+                        String dstPath = dst.getCanonicalPath();
+                        boolean caseOnly = srcPath.equalsIgnoreCase(dstPath) && !srcPath.equals(dstPath);
+
+                        if (caseOnly) {
+                            // Two-step temp rename for case-only changes on case-insensitive Android storage
+                            File tmp = new File(parent, ".ov_tmp_" + System.currentTimeMillis() + "_" + dst.getName());
+                            if (src.renameTo(tmp)) {
+                                ok = tmp.renameTo(dst);
+                                if (!ok) tmp.renameTo(src);
+                            }
+                        } else {
+                            if (dst.exists() && dst.isFile() && !srcPath.equals(dstPath)) {
+                                dst.delete();
+                            }
+                            ok = src.renameTo(dst);
+                            if (!ok) {
+                                // Real recursive copy + delete fallback (supports files AND folders across mounts)
+                                if (copyRecursive(src, dst)) {
+                                    ok = deleteRecursive(src);
+                                    if (!ok) failReason = "copied but could not remove source";
+                                } else {
+                                    failReason = "src.canWrite=" + src.canWrite() + ", dst.exists=" + dst.exists();
+                                }
+                            }
                         }
-                        ok = renameFrom.renameTo(dst);
+                    } catch (Exception e) {
+                        failReason = e.getMessage() != null ? e.getMessage() : e.toString();
                     }
-                    if (ok && dst != null) {
-                        emit("FTP moved/renamed to " + dst.getName());
+
+                    if (ok) {
+                        emit("FTP moved/renamed " + src.getName() + " → " + dst.getName());
                         if (callback != null) callback.onFsChanged("rename", dst.getAbsolutePath());
-                        renameFrom = null;
                         reply(250, "Renamed");
                     } else {
-                        renameFrom = null;
-                        reply(550, "Rename failed");
+                        String reason = failReason.isEmpty() ? "rename denied (grant All Files Access)" : failReason;
+                        emit("FTP rename failed: " + src.getName() + " → " + dst.getName() + " — " + reason);
+                        reply(550, "Rename failed: " + reason);
                     }
                     return true;
                 }
@@ -517,65 +678,88 @@ public class FtpServer {
         }
 
         private void handleList(String cmd, String arg) throws IOException {
-            String cleanArg = (arg.startsWith("-")) ? "" : arg;
+            // Strip only leading option flags (e.g. -a, -l, -la) while preserving any trailing path argument
+            String cleanArg = arg.trim();
+            while (cleanArg.startsWith("-")) {
+                int sp = cleanArg.indexOf(' ');
+                if (sp < 0) {
+                    cleanArg = "";
+                    break;
+                }
+                cleanArg = cleanArg.substring(sp + 1).trim();
+            }
             File target = resolveSafe(cwd, cleanArg);
             if (target == null || !target.exists()) {
                 reply(550, "Directory not found");
                 return;
             }
             reply(150, "Opening data connection");
-            try (Socket data = acceptData()) {
+            boolean ok = false;
+            try (Socket data = openDataSocket()) {
                 if (data == null) {
-                    reply(425, "Use PASV first");
+                    reply(425, "Use PASV or PORT first");
                     return;
                 }
-                BufferedWriter dw = new BufferedWriter(new OutputStreamWriter(data.getOutputStream(), StandardCharsets.UTF_8));
-                File[] items = target.isDirectory() ? target.listFiles() : new File[]{target};
-                SimpleDateFormat listFmt = new SimpleDateFormat("MMM dd HH:mm", Locale.US);
-                SimpleDateFormat mlsdFmt = new SimpleDateFormat("yyyyMMddHHmmss", Locale.US);
-                mlsdFmt.setTimeZone(TimeZone.getTimeZone("UTC"));
-                if (items != null) {
-                    for (File f : items) {
-                        if ("NLST".equals(cmd)) {
-                            dw.write(f.getName() + "\r\n");
-                        } else if ("MLSD".equals(cmd)) {
-                            String permFact = f.isDirectory() ? "elradfmw" : "adfrw";
-                            dw.write("type=" + (f.isDirectory() ? "dir" : "file")
-                                    + ";size=" + (f.isDirectory() ? 0 : f.length())
-                                    + ";modify=" + mlsdFmt.format(new Date(f.lastModified()))
-                                    + ";perm=" + permFact
-                                    + "; " + f.getName() + "\r\n");
-                        } else {
-                            // Full read/write/delete/rename permissions so Windows Explorer & clients never flag read-only
-                            String perm = f.isDirectory() ? "drwxrwxrwx" : "-rw-rw-rw-";
-                            String size = String.format(Locale.US, "%12d", f.isDirectory() ? 0 : f.length());
-                            String dt = listFmt.format(new Date(f.lastModified()));
-                            dw.write(perm + " 1 owner group " + size + " " + dt + " " + f.getName() + "\r\n");
+                try (BufferedWriter dw = new BufferedWriter(new OutputStreamWriter(data.getOutputStream(), StandardCharsets.UTF_8))) {
+                    File[] items = target.isDirectory() ? target.listFiles() : new File[]{target};
+                    SimpleDateFormat recentFmt = new SimpleDateFormat("MMM dd HH:mm", Locale.US);
+                    SimpleDateFormat oldFmt = new SimpleDateFormat("MMM dd  yyyy", Locale.US);
+                    SimpleDateFormat mlsdFmt = new SimpleDateFormat("yyyyMMddHHmmss", Locale.US);
+                    mlsdFmt.setTimeZone(TimeZone.getTimeZone("UTC"));
+                    long sixMonthsMs = 15552000000L;
+                    long nowMs = System.currentTimeMillis();
+                    if (items != null) {
+                        for (File f : items) {
+                            if ("NLST".equals(cmd)) {
+                                dw.write(f.getName() + "\r\n");
+                            } else if ("MLSD".equals(cmd)) {
+                                String permFact = f.isDirectory() ? "elradfmw" : "adfrw";
+                                dw.write("type=" + (f.isDirectory() ? "dir" : "file")
+                                        + ";size=" + (f.isDirectory() ? 0 : f.length())
+                                        + ";modify=" + mlsdFmt.format(new Date(f.lastModified()))
+                                        + ";perm=" + permFact
+                                        + "; " + f.getName() + "\r\n");
+                            } else {
+                                // Full read/write/delete/rename permissions + UNIX standard <6mo vs >=6mo date format
+                                String perm = f.isDirectory() ? "drwxrwxrwx" : "-rw-rw-rw-";
+                                String size = String.format(Locale.US, "%12d", f.isDirectory() ? 0 : f.length());
+                                long mod = f.lastModified();
+                                String dt = Math.abs(nowMs - mod) < sixMonthsMs
+                                        ? recentFmt.format(new Date(mod))
+                                        : oldFmt.format(new Date(mod));
+                                dw.write(perm + " 1 owner group " + size + " " + dt + " " + f.getName() + "\r\n");
+                            }
                         }
                     }
+                    dw.flush();
                 }
-                dw.flush();
-                reply(226, "Transfer complete");
+                ok = true;
             } catch (IOException e) {
                 reply(426, "Connection closed");
+                return;
             }
+            // Send 226 strictly AFTER data socket is closed cleanly
+            if (ok) reply(226, "Transfer complete");
         }
 
         private void handleRetr(String arg) throws IOException {
             File f = resolveSafe(cwd, arg);
             if (f == null || !f.isFile() || !f.canRead()) {
+                restOffset = 0L;
                 reply(550, "File not found");
                 return;
             }
             long skip = restOffset;
             restOffset = 0L;
             reply(150, "Opening binary mode data connection for " + f.getName());
-            try (Socket data = acceptData()) {
+            boolean ok = false;
+            try (Socket data = openDataSocket()) {
                 if (data == null) {
-                    reply(425, "Use PASV first");
+                    reply(425, "Use PASV or PORT first");
                     return;
                 }
-                try (BufferedInputStream fis = new BufferedInputStream(new FileInputStream(f), IO_BUFFER_SIZE)) {
+                try (BufferedInputStream fis = new BufferedInputStream(new FileInputStream(f), IO_BUFFER_SIZE);
+                     BufferedOutputStream dos = new BufferedOutputStream(data.getOutputStream(), IO_BUFFER_SIZE)) {
                     if (skip > 0) {
                         long remaining = skip;
                         while (remaining > 0) {
@@ -584,16 +768,17 @@ public class FtpServer {
                             remaining -= s;
                         }
                     }
-                    BufferedOutputStream dos = new BufferedOutputStream(data.getOutputStream(), IO_BUFFER_SIZE);
                     byte[] buf = new byte[IO_BUFFER_SIZE];
                     int n;
                     while ((n = fis.read(buf)) > 0) dos.write(buf, 0, n);
                     dos.flush();
                 }
-                reply(226, "Transfer complete");
+                ok = true;
             } catch (IOException e) {
                 reply(426, "Transfer aborted");
+                return;
             }
+            if (ok) reply(226, "Transfer complete");
         }
 
         private void handleStor(String arg, boolean append) throws IOException {
@@ -609,30 +794,78 @@ public class FtpServer {
             if (p != null && !p.exists()) p.mkdirs();
             reply(150, "Ok to send data");
             long written = 0L;
-            try (Socket data = acceptData()) {
+            boolean ok = false;
+            try (Socket data = openDataSocket()) {
                 if (data == null) {
-                    reply(425, "Use PASV first");
+                    reply(425, "Use PASV or PORT first");
                     return;
                 }
-                // Accept data socket BEFORE opening FileOutputStream so failed PASV never truncates an existing file
-                try (BufferedOutputStream fos = new BufferedOutputStream(new FileOutputStream(f, append || resumeAt > 0), IO_BUFFER_SIZE)) {
-                    BufferedInputStream dis = new BufferedInputStream(data.getInputStream(), IO_BUFFER_SIZE);
+                // Accept data socket BEFORE opening file so failed PASV/PORT never truncates an existing file
+                try (BufferedInputStream dis = new BufferedInputStream(data.getInputStream(), IO_BUFFER_SIZE)) {
                     byte[] buf = new byte[IO_BUFFER_SIZE];
-                    int n;
-                    while ((n = dis.read(buf)) > 0) {
-                        fos.write(buf, 0, n);
-                        written += n;
+                    if (resumeAt > 0 && !append) {
+                        try (RandomAccessFile raf = new RandomAccessFile(f, "rw")) {
+                            raf.seek(resumeAt);
+                            int n;
+                            while ((n = dis.read(buf)) > 0) {
+                                raf.write(buf, 0, n);
+                                written += n;
+                            }
+                        }
+                    } else {
+                        try (BufferedOutputStream fos = new BufferedOutputStream(new FileOutputStream(f, append), IO_BUFFER_SIZE)) {
+                            int n;
+                            while ((n = dis.read(buf)) > 0) {
+                                fos.write(buf, 0, n);
+                                written += n;
+                            }
+                            fos.flush();
+                        }
                     }
-                    fos.flush();
                 }
+                ok = true;
+            } catch (IOException e) {
+                emit("FTP write failed: " + f.getName() + " — " + e.getMessage() + " (grant All Files Access if denied)");
+                reply(426, "Transfer failed: " + e.getMessage());
+                return;
+            }
+            // Send 226 strictly AFTER file & data socket are closed cleanly
+            if (ok) {
                 if (callback != null) {
                     callback.onFileUploaded(f.getName(), written, f.getAbsolutePath());
                     callback.onFsChanged("upload", f.getAbsolutePath());
                 }
-                emit("FTP received " + f.getName());
+                emit("FTP received " + f.getName() + " (" + written + " B)");
                 reply(226, "Transfer complete");
+            }
+        }
+
+        private boolean copyRecursive(File src, File dst) {
+            try {
+                if (src.isDirectory()) {
+                    if (!dst.exists() && !dst.mkdirs()) return false;
+                    File[] kids = src.listFiles();
+                    if (kids != null) {
+                        for (File k : kids) {
+                            if (!copyRecursive(k, new File(dst, k.getName()))) return false;
+                        }
+                    }
+                    return true;
+                }
+                File parent = dst.getParentFile();
+                if (parent != null && !parent.exists()) parent.mkdirs();
+                try (BufferedInputStream in = new BufferedInputStream(new FileInputStream(src), IO_BUFFER_SIZE);
+                     BufferedOutputStream out = new BufferedOutputStream(new FileOutputStream(dst), IO_BUFFER_SIZE)) {
+                    byte[] buf = new byte[IO_BUFFER_SIZE];
+                    int n;
+                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                    out.flush();
+                }
+                dst.setLastModified(src.lastModified());
+                return true;
             } catch (IOException e) {
-                reply(426, "Transfer failed");
+                emit("FTP copy fallback failed: " + e.getMessage());
+                return false;
             }
         }
 
