@@ -158,6 +158,7 @@ public class MainActivity extends Activity {
                 final String cleanProvider = provider != null && provider.contains("|") ? provider.split("\\|")[0]
                         : (provider != null && provider.contains(":") ? provider.split(":")[0] : (provider != null ? provider : ""));
                 runOnUiThread(() -> {
+                    BrowserActivity.finishActiveAuthBrowser();
                     if (webView != null) {
                         String js = "window.__OMNIVAULT_NATIVE__=true;"
                                 + "window.__onNativeOAuth && window.__onNativeOAuth("
@@ -1724,8 +1725,16 @@ public class MainActivity extends Activity {
         if (webConnectServer != null && !webConnectServer.isRunning()) {
             webConnectServer.start("", 8088, 600);
         }
-        // Prefer an external system browser for OAuth (avoids Google's WebView disallowed_useragent),
-        // falling back to our in-app BrowserActivity on TV devices without a separate browser.
+        String lower = url.toLowerCase(Locale.US);
+        boolean isMicrosoft = lower.contains("login.microsoftonline.com") || lower.contains("login.live.com");
+        boolean isDropbox = lower.contains("www.dropbox.com/oauth2/authorize") || lower.contains("dropbox.com/oauth2/authorize");
+        // Microsoft & Dropbox open cleanly inside OmniVault's in-app BrowserActivity (with D-pad cursor + soft keyboard)
+        // and auto-close back to MainActivity as soon as WebConnectServer receives /oauth-callback/.
+        if (isMicrosoft || isDropbox) {
+            launchBrowser(url, true);
+            return;
+        }
+        // Google (accounts.google.com) must launch in external browser / Custom Tab to avoid 403 disallowed_useragent.
         Intent viewIntent = new Intent(Intent.ACTION_VIEW, Uri.parse(url));
         viewIntent.addCategory(Intent.CATEGORY_BROWSABLE);
         viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);

@@ -57,6 +57,7 @@ import java.io.ByteArrayInputStream;
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.InputStream;
+import java.lang.ref.WeakReference;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
@@ -81,6 +82,18 @@ public class BrowserActivity extends Activity {
 
     private static final String TAG = "OmniVaultBrowser";
     private static final int FILE_CHOOSER_REQUEST = 2001;
+    private static WeakReference<BrowserActivity> activeAuthBrowser = new WeakReference<>(null);
+
+    static void finishActiveAuthBrowser() {
+        final BrowserActivity b = activeAuthBrowser.get();
+        if (b != null) {
+            b.runOnUiThread(() -> {
+                if (!b.isFinishing()) {
+                    b.finish();
+                }
+            });
+        }
+    }
 
     private static final int BG_OBSIDIAN = Color.parseColor("#090A0D");
     private static final int BG_BAR = Color.parseColor("#12141B");
@@ -191,6 +204,9 @@ public class BrowserActivity extends Activity {
         Intent intent = getIntent();
         String initialUrl = normalizeUrl(intent != null ? intent.getStringExtra(EXTRA_URL) : null);
         authMode = intent != null && intent.getBooleanExtra(EXTRA_AUTH_MODE, false);
+        if (authMode) {
+            activeAuthBrowser = new WeakReference<>(this);
+        }
         prefs = getSharedPreferences("ov_browser", MODE_PRIVATE);
         overscanPct = prefs.getInt("overscan_pct", 4);
 
@@ -1381,6 +1397,9 @@ public class BrowserActivity extends Activity {
 
     @Override
     protected void onDestroy() {
+        if (activeAuthBrowser.get() == this) {
+            activeAuthBrowser.clear();
+        }
         if (filePathCallback != null) {
             filePathCallback.onReceiveValue(null);
             filePathCallback = null;

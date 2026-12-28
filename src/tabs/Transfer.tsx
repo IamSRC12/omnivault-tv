@@ -13,9 +13,9 @@ import {
   getActiveLoopbackPort,
   getEffectiveClientCredentials,
   getEffectiveGoogleClientType,
-  getOAuthClientId,
   getOAuthClientSource,
   getOAuthRedirectUri,
+  hasBuiltinClientId,
   isAccountAuthed,
   isNativeCloudEnv,
   listCloudFolder,
@@ -25,6 +25,7 @@ import {
   pollOneDriveDeviceLogin,
   removeCloudAccount,
   removeWebDav,
+  resolveAccountCredentials,
   signOutAccount,
   startOneDriveDeviceLogin,
   upsertCloudAccount,
@@ -413,15 +414,59 @@ function WebDavModal({ onClose }: { onClose: () => void }) {
   );
 }
 
-function OAuthModal({ provider, account, autoStart, onClose }: { provider: OAuthProvider; account?: CloudAccount; autoStart?: boolean; onClose: () => void }) {
+function MicrosoftLogo() {
+  return (
+    <svg width="13" height="13" viewBox="0 0 21 21" aria-hidden="true">
+      <rect x="1" y="1" width="9" height="9" fill="#f25022" />
+      <rect x="11" y="1" width="9" height="9" fill="#7fba00" />
+      <rect x="1" y="11" width="9" height="9" fill="#00a4ef" />
+      <rect x="11" y="11" width="9" height="9" fill="#ffb900" />
+    </svg>
+  );
+}
+
+function DropboxLogo() {
+  return (
+    <svg width="14" height="13" viewBox="0 0 24 22" fill="#0061ff" aria-hidden="true">
+      <path d="M6 1L0 5l6 4 6-4-6-4zm12 0l-6 4 6 4 6-4-6-4zM0 13l6 4 6-4-6-4-6 4zm18-4l-6 4 6 4 6-4-6-4zM6 18.2l6 3.8 6-3.8-6-3.8-6 3.8z" />
+    </svg>
+  );
+}
+
+function OAuthModal({
+  provider,
+  account,
+  autoStart,
+  isTempAccount,
+  onClose,
+}: {
+  provider: OAuthProvider;
+  account?: CloudAccount;
+  autoStart?: boolean;
+  isTempAccount?: boolean;
+  onClose: () => void;
+}) {
   const meta = OAUTH_META[provider];
   const native = isNativeEnv();
+  const hasBuiltin = hasBuiltinClientId(provider);
+  const usingBuiltin = hasBuiltin && (!account || Boolean(account.useBuiltin) || !account.clientId.trim());
+  const savedGoogleCreds = provider === "gdrive" ? getEffectiveClientCredentials("gdrive") : null;
   const [label, setLabel] = useState(() => account?.label ?? "");
-  const [clientId, setClientId] = useState(() => account?.clientId || getOAuthClientId(provider));
-  const [clientSecret, setClientSecret] = useState(() => account?.clientSecret ?? "");
+  // Zero leakage: NEVER prefill bundled VITE_ONEDRIVE_CLIENT_ID / VITE_DROPBOX_CLIENT_ID into input boxes
+  const [clientId, setClientId] = useState(() => {
+    if (provider !== "gdrive") {
+      return account && !account.useBuiltin ? account.clientId : "";
+    }
+    return account?.clientId || savedGoogleCreds?.clientId || "";
+  });
+  const [clientSecret, setClientSecret] = useState(() => {
+    if (provider !== "gdrive") return "";
+    return account?.clientSecret || savedGoogleCreds?.clientSecret || "";
+  });
   const [clientType, setClientType] = useState<GoogleClientType>(() =>
     account ? getEffectiveGoogleClientType(account) : (native ? "desktop" : "web"),
   );
+  const [showManual, setShowManual] = useState(() => !(provider === "gdrive" && native));
   const [copied, setCopied] = useState(false);
   const [launchState, setLaunchState] = useState<null | { mode: "popup" | "native"; url: string; blocked?: boolean }>(null);
   const [device, setDevice] = useState<null | { user_code: string; verification_uri: string }>(null);
@@ -430,9 +475,20 @@ function OAuthModal({ provider, account, autoStart, onClose }: { provider: OAuth
   const [err, setErr] = useState("");
   const abortRef = useRef<AbortController | null>(null);
   const autoStartedRef = useRef(false);
+  const completedRef = useRef(false);
   const redirectUri = getOAuthRedirectUri(provider, provider === "gdrive" ? clientType : undefined);
   const source = getOAuthClientSource(provider);
   const isGoogleDesktop = provider === "gdrive" && native && clientType === "desktop";
+  const canSignIn = Boolean(clientId.trim() || hasBuiltin);
+
+  const safeClose = () => {
+    abortRef.current?.abort();
+    if (isTempAccount && !completedRef.current && account?.id) {
+      const fresh = getAccount(account.id);
+      if (fresh && !isAccountAuthed(fresh)) removeCloudAccount(account.id);
+    }
+    onClose();
+  };
 
   useEffect(() => () => { abortRef.current?.abort(); }, []);
 
@@ -443,6 +499,7 @@ function OAuthModal({ provider, account, autoStart, onClose }: { provider: OAuth
     const onReceived = (e: Event) => {
       const d = (e as CustomEvent<{ provider: OAuthProvider; account: CloudAccount }>).detail;
       if (d?.provider === provider && d.account) {
+        completedRef.current = true;
         setClientId(d.account.clientId);
         if (d.account.clientSecret) setClientSecret(d.account.clientSecret);
         setLabel(d.account.label);
@@ -455,29 +512,33 @@ function OAuthModal({ provider, account, autoStart, onClose }: { provider: OAuth
 
   const addOnly = () => {
     const trimmed = clientId.trim();
-    if (!trimmed) {
+    if (!trimmed && !hasBuiltin) {
       setErr(`Paste your ${meta.label} OAuth Client ID first (or scan the QR on your phone).`);
       return;
     }
+    const useBuiltinNow = hasBuiltin && !trimmed;
     const acct = upsertCloudAccount({
       id: account?.id,
       provider,
-      clientId: trimmed,
-      clientSecret,
+      clientId: useBuiltinNow ? "" : trimmed,
+      clientSecret: useBuiltinNow ? undefined : clientSecret,
+      useBuiltin: useBuiltinNow,
       label,
       clientType: provider === "gdrive" ? clientType : undefined,
     });
-    toast(`${acct.label} added — click Sign in whenever you're ready`);
+    completedRef.current = true;
+    toast(`${acct.label} saved`);
     onClose();
   };
 
   const signIn = async () => {
     const trimmed = clientId.trim();
-    if (!trimmed) {
+    const useBuiltinNow = hasBuiltin && !trimmed;
+    if (!trimmed && !useBuiltinNow) {
       setErr(`Paste your ${meta.label} OAuth Client ID first.`);
       return;
     }
-    if (isGoogleDesktop && !clientSecret.trim() && !(import.meta.env.VITE_GOOGLE_CLIENT_SECRET ?? "").trim()) {
+    if (isGoogleDesktop && !clientSecret.trim()) {
       setErr("Google Desktop app sign-in needs your Client Secret (shown right below Client ID in Google Cloud Console). Paste it below, or switch Client Type to Web App.");
       return;
     }
@@ -485,22 +546,29 @@ function OAuthModal({ provider, account, autoStart, onClose }: { provider: OAuth
     const acct = upsertCloudAccount({
       id: account?.id,
       provider,
-      clientId: trimmed,
-      clientSecret,
+      clientId: useBuiltinNow ? "" : trimmed,
+      clientSecret: useBuiltinNow ? undefined : clientSecret,
+      useBuiltin: useBuiltinNow,
       label,
       clientType: provider === "gdrive" ? clientType : undefined,
     });
+    const creds = resolveAccountCredentials(acct);
+    if (!creds.clientId) {
+      setErr(`${meta.label} Client ID is not configured.`);
+      return;
+    }
     setBusy(true);
     try {
-      if (provider === "onedrive" && native) {
+      if (provider === "onedrive" && native && autoStart) {
         abortRef.current?.abort();
         const ac = new AbortController();
         abortRef.current = ac;
-        const dc = await startOneDriveDeviceLogin(acct.clientId);
+        const dc = await startOneDriveDeviceLogin(creds.clientId);
         setDevice({ user_code: dc.user_code, verification_uri: dc.verification_uri });
         setBusy(false);
         try {
-          await pollOneDriveDeviceLogin(acct.clientId, dc.device_code, dc.interval, ac.signal, acct.id);
+          await pollOneDriveDeviceLogin(creds.clientId, dc.device_code, dc.interval, ac.signal, acct.id);
+          completedRef.current = true;
           const fresh = getAccount(acct.id) ?? acct;
           const mountId = ensureCloudMount({
             cloudProvider: "onedrive",
@@ -518,6 +586,7 @@ function OAuthModal({ provider, account, autoStart, onClose }: { provider: OAuth
         }
         return;
       }
+      completedRef.current = true;
       const res = await openAccountOAuth(acct);
       setLaunchState(res);
       if (res.mode === "popup" && res.blocked) {
@@ -544,160 +613,209 @@ function OAuthModal({ provider, account, autoStart, onClose }: { provider: OAuth
 
   useEffect(() => {
     if (!autoStart || autoStartedRef.current) return;
-    if (!clientId.trim()) return;
+    if (!canSignIn) return;
     autoStartedRef.current = true;
     void signIn();
   }, [autoStart]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <Modal
-      title={`${account ? "Edit / Sign in:" : "Add"} ${account ? account.label : meta.label}`}
-      sub={provider === "onedrive" && native ? "Scan QR on your phone — zero remote typing" : "Multi-account OAuth 2.0 — zero hardcoded secrets"}
-      onClose={() => { abortRef.current?.abort(); onClose(); }}
+      title={`${account ? "Edit / Sign in:" : provider === "gdrive" ? "Connect" : "Settings:"} ${account ? account.label : meta.label}`}
+      sub={
+        autoStart && provider === "onedrive"
+          ? "Scan QR on your phone — zero remote typing"
+          : hasBuiltin
+            ? "Built-in OAuth is active — optional custom override"
+            : "Your own free OAuth 2.0 keys — zero hardcoded secrets"
+      }
+      onClose={safeClose}
       width={620}
       footer={
         <>
-          <Btn onClick={() => { abortRef.current?.abort(); onClose(); }}>Close</Btn>
-          <Btn onClick={addOnly} disabled={!clientId.trim()}>
-            <Plus size={14} /> {account ? "Save Account" : "Add Account"}
+          <Btn onClick={safeClose}>Close</Btn>
+          {hasBuiltin && account && !account.useBuiltin && account.clientId.trim() && (
+            <Btn
+              onClick={() => {
+                upsertCloudAccount({ id: account.id, provider, clientId: "", useBuiltin: true, label });
+                setClientId("");
+                completedRef.current = true;
+                toast(`${meta.label} reset to Built-in OAuth`);
+                onClose();
+              }}
+            >
+              Use Built-in
+            </Btn>
+          )}
+          <Btn onClick={addOnly} disabled={!canSignIn}>
+            <Plus size={14} /> {account ? "Save Account" : "Save"}
           </Btn>
-          <Btn kind="solid" disabled={!clientId.trim() || busy} onClick={() => void signIn()}>
-            <ExternalLink size={14} /> {busy ? "Starting…" : account ? `Sign in ${meta.shortLabel}` : `Add & Sign In`}
+          <Btn kind="solid" disabled={!canSignIn || busy} onClick={() => void signIn()}>
+            <ExternalLink size={14} /> {busy ? "Starting…" : `Sign in ${meta.shortLabel}`}
           </Btn>
         </>
       }
     >
       <div className="space-y-3 text-[0.88rem]">
-        {guideUrl ? (
+        {hasBuiltin && (
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-[0.84rem] text-emerald-200">
+            <b>Built-in OAuth is active.</b> You can sign in directly with 1 click without entering any keys. Fields below are only for optional custom overrides.
+          </div>
+        )}
+
+        {provider === "gdrive" && guideUrl && (
           <div className="flex items-center gap-4 rounded-xl border border-accent/35 bg-accent/10 p-3.5">
             <div className="shrink-0 rounded-xl bg-white p-2">
-              <QR value={guideUrl} size={126} />
+              <QR value={guideUrl} size={136} />
             </div>
             <div className="space-y-1 text-[0.84rem] text-ink2">
-              <div className="font-bold text-accent">Scan with Phone — Send Client ID Without Typing!</div>
-              <div>1. Scan QR → tap <b>Copy Prompt for Sign In</b></div>
-              <div>2. Open <b>ChatGPT</b> or <b>Gemini</b> and paste it</div>
-              <div>3. Follow the simple step-by-step guide</div>
-              <div>4. Paste Nickname + Client ID{provider === "gdrive" ? (isGoogleDesktop ? " (+ Client Secret)" : " (+ optional Secret)") : ""} on your phone to send straight to this TV</div>
+              <div className="font-bold text-accent">1-Step Phone Setup (Zero Remote Typing)</div>
+              <div>1. Scan QR on your phone → follow the short guide</div>
+              <div>2. Paste your free Desktop <b>Client ID &amp; Secret</b> on your phone</div>
+              <div>3. TV saves it automatically and opens Google login</div>
               <div className="mono pt-0.5 text-[0.74rem] text-muted">{guideUrl}</div>
             </div>
           </div>
-        ) : (
-          <div className="rounded-xl bg-fill/50 px-3.5 py-2.5 text-ink2">
-            <div>{meta.setupHint}</div>
-            <div className="mt-1.5 text-[0.8rem] text-muted">
-              Env variable option: <span className="mono text-ink">{meta.envKey}</span> (source: <span className="mono text-ink">{source}</span>).
-            </div>
+        )}
+
+        {provider === "gdrive" && savedGoogleCreds?.clientId && !account && (
+          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-[0.82rem] text-emerald-200">
+            Saved Google Client ID detected on this TV — click <b>Sign in Google Drive</b> to link another Gmail right away.
           </div>
         )}
 
         {provider === "gdrive" && native && (
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-fill/40 px-3 py-2">
-            <span className="text-[0.8rem] text-muted">Google Cloud OAuth Client Type</span>
-            <Seg
-              value={clientType}
-              options={[
-                ["desktop", "Desktop App (No URI needed)"],
-                ["web", "Web App (Custom URI)"],
-              ]}
-              onChange={setClientType}
-            />
-          </div>
-        )}
-
-        {isGoogleDesktop ? (
-          <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-[0.82rem] text-emerald-200">
-            <b>Desktop App mode active:</b> Google automatically allows <span className="mono">{redirectUri}</span> — you do <b>not</b> need to configure any Authorized Redirect URI in Google Cloud Console!
-          </div>
-        ) : (
-          <div>
-            <span className="mb-1 block text-[0.8rem] text-muted">Authorized Redirect URI (paste exact URL into your OAuth app — NO query string)</span>
-            <div className="flex items-center gap-2">
-              <input className="input mono min-w-0 flex-1 text-[0.8rem]" dir="ltr" readOnly value={redirectUri} />
-              <Btn sm onClick={copyUri}>{copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}</Btn>
-            </div>
-          </div>
-        )}
-
-        <label className="block">
-          <span className="mb-1 block text-[0.8rem] text-muted">Account Name (optional — e.g. Personal, Movies, Work)</span>
-          <div className="flex items-center gap-2">
-            <input
-              className="input min-w-0 flex-1"
-              value={label}
-              onChange={(e) => setLabel(e.target.value)}
-              onKeyDown={(e) => {
-                if (native && e.key === "Enter") {
-                  e.preventDefault();
-                  void editWithRemote("Account Name", label, `${meta.label} Personal`, setLabel);
-                }
-              }}
-              placeholder={`${meta.label} Personal`}
-            />
-            {native && (
-              <Btn sm onClick={() => void editWithRemote("Account Name", label, `${meta.label} Personal`, setLabel)}>
-                <PencilLine size={13} /> Edit
-              </Btn>
-            )}
-          </div>
-        </label>
-
-        <label className="block">
-          <span className="mb-1 block text-[0.8rem] text-muted">{meta.label} OAuth Client ID</span>
-          <div className="flex items-center gap-2">
-            <input
-              className="input mono min-w-0 flex-1"
-              dir="ltr"
-              value={clientId}
-              onChange={(e) => setClientId(e.target.value)}
-              onKeyDown={(e) => {
-                if (native && e.key === "Enter") {
-                  e.preventDefault();
-                  void editWithRemote(`${meta.label} Client ID`, clientId, "Paste or type Client ID", setClientId);
-                }
-              }}
-              placeholder="Paste Client ID (or send from phone via QR above)"
-            />
-            {native && (
-              <Btn sm onClick={() => void editWithRemote(`${meta.label} Client ID`, clientId, "Paste or type Client ID", setClientId)}>
-                <PencilLine size={13} /> Edit
-              </Btn>
-            )}
-          </div>
-        </label>
-
-        {provider === "gdrive" && (
-          <label className="block">
-            <span className="mb-1 block text-[0.8rem] text-muted">
-              {isGoogleDesktop
-                ? "Google Client Secret (required for Desktop App — starts with GOCSPX-)"
-                : "Google Client Secret (optional for Web App)"}
+          <div className="flex items-center justify-between">
+            <span className="text-[0.8rem] text-muted">
+              Default: <b>Desktop App</b> (no Redirect URI needed)
             </span>
-            <div className="flex items-center gap-2">
-              <input
-                className="input mono min-w-0 flex-1"
-                dir="ltr"
-                value={clientSecret}
-                onChange={(e) => setClientSecret(e.target.value)}
-                onKeyDown={(e) => {
-                  if (native && e.key === "Enter") {
-                    e.preventDefault();
-                    void editWithRemote("Google Client Secret", clientSecret, "GOCSPX-...", setClientSecret);
-                  }
-                }}
-                placeholder={
-                  isGoogleDesktop
-                    ? "Paste Client Secret from Google Cloud Console (GOCSPX-...)"
-                    : "Leave blank for instant sign-in, or paste Client Secret for permanent auto-refresh"
-                }
-              />
-              {native && (
-                <Btn sm onClick={() => void editWithRemote("Google Client Secret", clientSecret, "GOCSPX-...", setClientSecret)}>
-                  <PencilLine size={13} /> Edit
-                </Btn>
-              )}
-            </div>
-          </label>
+            <Btn sm onClick={() => setShowManual((v) => !v)}>
+              {showManual ? "Hide Manual / Advanced" : "Manual / Advanced"}
+            </Btn>
+          </div>
+        )}
+
+        {showManual && (
+          <div className="space-y-3 rounded-xl border border-line/70 bg-fill/20 p-3">
+            {!guideUrl && !hasBuiltin && (
+              <div className="rounded-xl bg-fill/50 px-3.5 py-2.5 text-ink2">
+                <div>{meta.setupHint}</div>
+                <div className="mt-1.5 text-[0.8rem] text-muted">
+                  Env variable option: <span className="mono text-ink">{meta.envKey}</span> (source: <span className="mono text-ink">{source}</span>).
+                </div>
+              </div>
+            )}
+
+            {provider === "gdrive" && native && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-fill/40 px-3 py-2">
+                <span className="text-[0.8rem] text-muted">Google Cloud OAuth Client Type</span>
+                <Seg
+                  value={clientType}
+                  options={[
+                    ["desktop", "Desktop App (No URI needed)"],
+                    ["web", "Web App (Custom URI)"],
+                  ]}
+                  onChange={setClientType}
+                />
+              </div>
+            )}
+
+            {isGoogleDesktop ? (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-[0.82rem] text-emerald-200">
+                <b>Desktop App mode:</b> Google automatically allows <span className="mono">{redirectUri}</span> — zero Redirect URI setup needed.
+              </div>
+            ) : (
+              <div>
+                <span className="mb-1 block text-[0.8rem] text-muted">Authorized Redirect URI (exact URL — no query string)</span>
+                <div className="flex items-center gap-2">
+                  <input className="input mono min-w-0 flex-1 text-[0.8rem]" dir="ltr" readOnly value={redirectUri} />
+                  <Btn sm onClick={copyUri}>{copied ? <Check size={13} /> : <Copy size={13} />} {copied ? "Copied" : "Copy"}</Btn>
+                </div>
+              </div>
+            )}
+
+            <label className="block">
+              <span className="mb-1 block text-[0.8rem] text-muted">Account Name (optional — e.g. Personal, Work)</span>
+              <div className="flex items-center gap-2">
+                <input
+                  className="input min-w-0 flex-1"
+                  value={label}
+                  onChange={(e) => setLabel(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (native && e.key === "Enter") {
+                      e.preventDefault();
+                      void editWithRemote("Account Name", label, `${meta.label} Personal`, setLabel);
+                    }
+                  }}
+                  placeholder={`${meta.label} Personal`}
+                />
+                {native && (
+                  <Btn sm onClick={() => void editWithRemote("Account Name", label, `${meta.label} Personal`, setLabel)}>
+                    <PencilLine size={13} /> Edit
+                  </Btn>
+                )}
+              </div>
+            </label>
+
+            <label className="block">
+              <span className="mb-1 block text-[0.8rem] text-muted">
+                {usingBuiltin ? `Custom ${meta.label} Client ID (optional override — leave blank for built-in)` : `${meta.label} OAuth Client ID`}
+              </span>
+              <div className="flex items-center gap-2">
+                <input
+                  className="input mono min-w-0 flex-1"
+                  dir="ltr"
+                  value={clientId}
+                  onChange={(e) => setClientId(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (native && e.key === "Enter") {
+                      e.preventDefault();
+                      void editWithRemote(`${meta.label} Client ID`, clientId, "Paste or type Client ID", setClientId);
+                    }
+                  }}
+                  placeholder={usingBuiltin ? "Blank = use built-in OAuth key" : "Paste Client ID (or send from phone via QR above)"}
+                />
+                {native && (
+                  <Btn sm onClick={() => void editWithRemote(`${meta.label} Client ID`, clientId, "Paste or type Client ID", setClientId)}>
+                    <PencilLine size={13} /> Edit
+                  </Btn>
+                )}
+              </div>
+            </label>
+
+            {provider === "gdrive" && (
+              <label className="block">
+                <span className="mb-1 block text-[0.8rem] text-muted">
+                  {isGoogleDesktop
+                    ? "Google Client Secret (required for Desktop App — starts with GOCSPX-)"
+                    : "Google Client Secret (optional for Web App)"}
+                </span>
+                <div className="flex items-center gap-2">
+                  <input
+                    className="input mono min-w-0 flex-1"
+                    dir="ltr"
+                    value={clientSecret}
+                    onChange={(e) => setClientSecret(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (native && e.key === "Enter") {
+                        e.preventDefault();
+                        void editWithRemote("Google Client Secret", clientSecret, "GOCSPX-...", setClientSecret);
+                      }
+                    }}
+                    placeholder={
+                      isGoogleDesktop
+                        ? "Paste Client Secret from Google Cloud Console (GOCSPX-...)"
+                        : "Optional — paste Client Secret for auto-refresh"
+                    }
+                  />
+                  {native && (
+                    <Btn sm onClick={() => void editWithRemote("Google Client Secret", clientSecret, "GOCSPX-...", setClientSecret)}>
+                      <PencilLine size={13} /> Edit
+                    </Btn>
+                  )}
+                </div>
+              </label>
+            )}
+          </div>
         )}
 
         {device && (
@@ -726,15 +844,9 @@ function OAuthModal({ provider, account, autoStart, onClose }: { provider: OAuth
             <div>
               <div className="font-semibold text-emerald-300">Loopback Sign-In Bridge Active (127.0.0.1:{getActiveLoopbackPort()})</div>
               <div className="mt-0.5">
-                Opened securely outside the WebView to avoid Google’s <span className="mono">disallowed_useragent</span> block. Complete sign-in in the browser window on your TV — OmniVault will return automatically.
+                Complete sign-in in the browser window on your TV — OmniVault will return automatically.
               </div>
             </div>
-          </div>
-        )}
-
-        {native && !launchState && (
-          <div className="text-[0.8rem] text-muted">
-            On Android TV / Fire TV, OmniVault uses its local loopback callback bridge (<span className="mono">127.0.0.1:8088</span>) so OAuth never triggers WebView blocks.
           </div>
         )}
 
@@ -744,19 +856,21 @@ function OAuthModal({ provider, account, autoStart, onClose }: { provider: OAuth
           </div>
         )}
 
-        <div className="text-[0.8rem] text-muted">
-          Developer console:{" "}
-          <button
-            type="button"
-            className="underline decoration-dotted hover:text-ink"
-            onClick={() => {
-              if (native && getNativeBridge()?.openBrowser) getNativeBridge()!.openBrowser(meta.docsUrl);
-              else window.open(meta.docsUrl, "_blank", "noopener,noreferrer");
-            }}
-          >
-            {meta.docsUrl}
-          </button>
-        </div>
+        {showManual && (
+          <div className="text-[0.8rem] text-muted">
+            Developer console:{" "}
+            <button
+              type="button"
+              className="underline decoration-dotted hover:text-ink"
+              onClick={() => {
+                if (native && getNativeBridge()?.openBrowser) getNativeBridge()!.openBrowser(meta.docsUrl);
+                else window.open(meta.docsUrl, "_blank", "noopener,noreferrer");
+              }}
+            >
+              {meta.docsUrl}
+            </button>
+          </div>
+        )}
       </div>
     </Modal>
   );
@@ -766,7 +880,7 @@ function LanCloud() {
   const cs = cloudStore.use();
   vfsStore.use();
   const [webdavOpen, setWebdavOpen] = useState(false);
-  const [modal, setModal] = useState<null | { provider: OAuthProvider; account?: CloudAccount; autoStart?: boolean }>(null);
+  const [modal, setModal] = useState<null | { provider: OAuthProvider; account?: CloudAccount; autoStart?: boolean; isTempAccount?: boolean }>(null);
   const [busyProvider, setBusyProvider] = useState<OAuthProvider | null>(null);
   const [openProviders, setOpenProviders] = useState<Record<OAuthProvider, boolean>>({
     gdrive: true,
@@ -843,35 +957,50 @@ function LanCloud() {
     toast(`Removed ${displayName}`);
   };
 
-  const directSignIn = async (p: OAuthProvider, existing?: CloudAccount) => {
+  const findOrCreateTempAccount = (p: OAuthProvider, existing?: CloudAccount): { acct: CloudAccount; createdTemp: boolean } => {
+    if (existing) return { acct: existing, createdTemp: false };
+    // No ghost accounts: reuse any existing unauthenticated account for this provider
+    const unauth = cs.accounts.find((a) => a.provider === p && !isAccountAuthed(a));
+    if (unauth) return { acct: unauth, createdTemp: false };
+    const builtin = hasBuiltinClientId(p);
+    if (builtin) {
+      const created = upsertCloudAccount({ provider: p, clientId: "", useBuiltin: true, label: OAUTH_META[p].label });
+      return { acct: created, createdTemp: true };
+    }
     const creds = getEffectiveClientCredentials(p);
-    const useId = existing?.clientId.trim() || creds.clientId;
-    if (!useId) {
+    const created = upsertCloudAccount({
+      provider: p,
+      clientId: creds.clientId,
+      clientSecret: creds.clientSecret,
+      label: OAUTH_META[p].label,
+      clientType: p === "gdrive" ? (isNativeEnv() && creds.clientSecret ? "desktop" : "web") : undefined,
+    });
+    return { acct: created, createdTemp: true };
+  };
+
+  const directSignIn = async (p: OAuthProvider, existing?: CloudAccount, viaPhoneQr = false) => {
+    const builtin = hasBuiltinClientId(p);
+    const creds = getEffectiveClientCredentials(p);
+    if (!builtin && !existing?.clientId.trim() && !creds.clientId) {
       setModal({ provider: p, account: existing });
       return;
     }
-    const useSecret = existing?.clientSecret?.trim() || creds.clientSecret;
-    const acct =
-      existing ??
-      upsertCloudAccount({
-        provider: p,
-        clientId: useId,
-        clientSecret: useSecret,
-        label: OAUTH_META[p].label,
-        clientType: p === "gdrive" ? (isNativeEnv() && useSecret ? "desktop" : "web") : undefined,
-      });
 
-    // OneDrive on TV uses QR Device Code flow inside the modal (auto-started)
-    if (p === "onedrive" && isNativeEnv()) {
-      setModal({ provider: p, account: acct, autoStart: true });
+    const { acct, createdTemp } = findOrCreateTempAccount(p, existing);
+
+    // OneDrive "Phone QR" button launches Device Code flow (auto-started)
+    if (p === "onedrive" && viaPhoneQr) {
+      setModal({ provider: p, account: acct, autoStart: true, isTempAccount: createdTemp });
       return;
     }
 
     // Google Desktop app requires a Client Secret before launching loopback auth
-    if (p === "gdrive" && isNativeEnv() && getEffectiveGoogleClientType(acct) === "desktop" && !useSecret) {
+    const resolved = resolveAccountCredentials(acct);
+    if (p === "gdrive" && isNativeEnv() && getEffectiveGoogleClientType(acct) === "desktop" && !resolved.clientSecret) {
       setModal({ provider: p, account: acct });
       return;
     }
+
     setBusyProvider(p);
     try {
       const res = await openAccountOAuth(acct);
@@ -881,6 +1010,7 @@ function LanCloud() {
         toast(`Opening ${OAUTH_META[p].label} sign-in…`);
       }
     } catch (e) {
+      if (createdTemp && !isAccountAuthed(acct)) removeCloudAccount(acct.id);
       toast(`${OAUTH_META[p].label}: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
       setBusyProvider(null);
@@ -944,20 +1074,44 @@ function LanCloud() {
                       {list.length} {list.length === 1 ? "account" : "accounts"}
                     </span>
                   </button>
-                  {getEffectiveClientCredentials(p).clientId ? (
+                  {p === "onedrive" && (hasBuiltinClientId("onedrive") || getEffectiveClientCredentials("onedrive").clientId) ? (
                     <>
-                      <Btn
-                        sm
-                        kind="primary"
+                      <button
+                        type="button"
                         disabled={busyProvider === p}
-                        onClick={() => void directSignIn(p)}
+                        onClick={() => void directSignIn("onedrive")}
+                        className="f-row flex items-center gap-1.5 rounded-full bg-white px-3 py-1 text-[0.78rem] font-semibold text-[#1b1b1b] hover:bg-white/90 disabled:opacity-60"
                       >
-                        <ExternalLink size={12} /> {busyProvider === p ? "Opening…" : `Sign in with ${meta.label.split(" ")[0]}`}
-                      </Btn>
+                        <MicrosoftLogo /> {busyProvider === p ? "Opening…" : "Sign in with Microsoft"}
+                      </button>
+                      {isNativeEnv() && (
+                        <Btn sm onClick={() => void directSignIn("onedrive", undefined, true)}>
+                          Phone QR
+                        </Btn>
+                      )}
                       <Btn
                         sm
-                        title="Custom Keys / Advanced OAuth Client ID"
-                        aria-label={`Custom ${meta.label} keys`}
+                        title="Custom Keys / Optional Override"
+                        aria-label="Custom OneDrive keys"
+                        onClick={() => setModal({ provider: p })}
+                      >
+                        <Settings2 size={12} />
+                      </Btn>
+                    </>
+                  ) : p === "dropbox" && (hasBuiltinClientId("dropbox") || getEffectiveClientCredentials("dropbox").clientId) ? (
+                    <>
+                      <button
+                        type="button"
+                        disabled={busyProvider === p}
+                        onClick={() => void directSignIn("dropbox")}
+                        className="f-row flex items-center gap-1.5 rounded-full bg-white px-3 py-1 text-[0.78rem] font-semibold text-[#0061ff] hover:bg-white/90 disabled:opacity-60"
+                      >
+                        <DropboxLogo /> {busyProvider === p ? "Opening…" : "Sign in with Dropbox"}
+                      </button>
+                      <Btn
+                        sm
+                        title="Custom Keys / Optional Override"
+                        aria-label="Custom Dropbox keys"
                         onClick={() => setModal({ provider: p })}
                       >
                         <Settings2 size={12} />
@@ -965,7 +1119,7 @@ function LanCloud() {
                     </>
                   ) : (
                     <Btn sm kind="primary" onClick={() => setModal({ provider: p })}>
-                      <Plus size={12} /> Connect
+                      <Plus size={12} /> {p === "gdrive" && list.length > 0 ? "Add Account" : "Connect"}
                     </Btn>
                   )}
                 </div>
@@ -1004,7 +1158,9 @@ function LanCloud() {
                           {acctOpen && (
                             <div className="space-y-2 border-t border-line/50 px-3 py-2 text-[0.78rem]">
                               <div className="mono truncate text-muted">
-                                Client ID: {acct.clientId.slice(0, 28)}…
+                                {acct.useBuiltin || !acct.clientId.trim()
+                                  ? "Built-in OAuth active (keys hidden)"
+                                  : `Client ID: ${acct.clientId.slice(0, 28)}…`}
                               </div>
                               <div className="flex flex-wrap gap-1.5">
                                 {authed && <Btn sm kind="primary" onClick={() => openAccountInFiles(acct)}>Browse All Files</Btn>}
@@ -1061,7 +1217,15 @@ function LanCloud() {
       </div>
 
       {webdavOpen && <WebDavModal onClose={() => setWebdavOpen(false)} />}
-      {modal && <OAuthModal provider={modal.provider} account={modal.account} autoStart={modal.autoStart} onClose={() => setModal(null)} />}
+      {modal && (
+        <OAuthModal
+          provider={modal.provider}
+          account={modal.account}
+          autoStart={modal.autoStart}
+          isTempAccount={modal.isTempAccount}
+          onClose={() => setModal(null)}
+        />
+      )}
     </div>
   );
 }

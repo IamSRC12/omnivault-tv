@@ -36,6 +36,8 @@ export interface CloudAccount {
   clientId: string;
   clientSecret?: string;
   clientType?: GoogleClientType;
+  /** When true, reads bundled VITE_ONEDRIVE_CLIENT_ID / VITE_DROPBOX_CLIENT_ID in memory at runtime without storing it. */
+  useBuiltin?: boolean;
   accessToken?: string;
   refreshToken?: string;
   expiresAt?: number;
@@ -82,7 +84,7 @@ export const OAUTH_META: Record<OAuthProvider, OAuthProviderMeta> = {
     label: "OneDrive",
     shortLabel: "OneDrive",
     authUrl: "https://login.microsoftonline.com/common/oauth2/v2.0/authorize",
-    scope: "Files.Read offline_access",
+    scope: "Files.Read User.Read offline_access",
     docsUrl: "https://portal.azure.com/#view/Microsoft_AAD_RegisteredApps/ApplicationsListBlade",
     setupHint: "Register a Single-page application (SPA) in Microsoft Entra ID / Azure Portal, add Files.Read permission, and add the redirect URI below.",
     envKey: "VITE_ONEDRIVE_CLIENT_ID",
@@ -92,7 +94,7 @@ export const OAUTH_META: Record<OAuthProvider, OAuthProviderMeta> = {
     label: "Dropbox",
     shortLabel: "Dropbox",
     authUrl: "https://www.dropbox.com/oauth2/authorize",
-    scope: "files.metadata.read files.content.read",
+    scope: "files.metadata.read files.content.read account_info.read",
     docsUrl: "https://www.dropbox.com/developers/apps",
     setupHint: "Create a Scoped App in Dropbox App Console with files.metadata.read & files.content.read permissions, and add the redirect URI below.",
     envKey: "VITE_DROPBOX_CLIENT_ID",
@@ -192,10 +194,19 @@ cloudStore.get().webdavs.forEach((w) => {
 
 /* ---------- OAuth Client ID & Token helpers ---------- */
 
-function readEnvClientSecret(p: OAuthProvider): string | undefined {
-  if (p !== "gdrive") return undefined;
-  const s = (import.meta.env.VITE_GOOGLE_CLIENT_SECRET ?? "").trim();
-  return s || undefined;
+export function hasBuiltinClientId(provider: OAuthProvider): boolean {
+  if (provider === "gdrive") return false;
+  return Boolean(readEnvClientId(provider));
+}
+
+export function resolveAccountCredentials(acct: CloudAccount): { clientId: string; clientSecret?: string } {
+  if ((acct.provider === "onedrive" || acct.provider === "dropbox") && (acct.useBuiltin || !acct.clientId.trim())) {
+    return { clientId: readEnvClientId(acct.provider) };
+  }
+  return {
+    clientId: acct.clientId.trim(),
+    clientSecret: acct.clientSecret?.trim() || undefined,
+  };
 }
 
 export function getEffectiveClientCredentials(provider: OAuthProvider): {
@@ -203,13 +214,14 @@ export function getEffectiveClientCredentials(provider: OAuthProvider): {
   clientSecret?: string;
   source: "env" | "account" | "none";
 } {
-  const envId = readEnvClientId(provider);
-  if (envId) {
-    return {
-      clientId: envId,
-      clientSecret: readEnvClientSecret(provider),
-      source: "env",
-    };
+  if (provider !== "gdrive") {
+    const envId = readEnvClientId(provider);
+    if (envId) {
+      return {
+        clientId: envId,
+        source: "env",
+      };
+    }
   }
   const savedList = cloudStore.get().accounts.filter((a) => a.provider === provider && a.clientId.trim());
   const withSecret = savedList.find((a) => a.clientSecret?.trim());
@@ -334,15 +346,18 @@ export function upsertCloudAccount(input: {
   clientSecret?: string;
   label?: string;
   clientType?: GoogleClientType;
+  useBuiltin?: boolean;
 }): CloudAccount {
-  const cid = input.clientId.trim();
-  const csec = (input.clientSecret ?? "").trim() || undefined;
+  const isBuiltin = Boolean(input.useBuiltin && input.provider !== "gdrive");
+  // Zero leakage: never persist bundled VITE_ONEDRIVE_CLIENT_ID / VITE_DROPBOX_CLIENT_ID to storage
+  const cid = isBuiltin ? "" : input.clientId.trim();
+  const csec = isBuiltin ? undefined : (input.clientSecret ?? "").trim() || undefined;
   const ctype: GoogleClientType | undefined =
     input.provider === "gdrive"
       ? (input.clientType ?? (isNativeCloudEnv() && csec ? "desktop" : "web"))
       : undefined;
   const list = cloudStore.get().accounts;
-  if (cid) setOAuthClientId(input.provider, cid);
+  if (cid && !isBuiltin) setOAuthClientId(input.provider, cid);
 
   if (input.id) {
     const existing = list.find((a) => a.id === input.id);
@@ -351,6 +366,7 @@ export function upsertCloudAccount(input: {
         ...existing,
         clientId: cid,
         clientSecret: csec,
+        useBuiltin: isBuiltin || undefined,
         clientType: ctype ?? existing.clientType,
         label: input.label?.trim() || existing.label,
       };
@@ -368,6 +384,7 @@ export function upsertCloudAccount(input: {
     label: input.label?.trim() || `${OAUTH_META[input.provider].label} #${sameCount + 1}`,
     clientId: cid,
     clientSecret: csec,
+    useBuiltin: isBuiltin || undefined,
     clientType: ctype,
   };
   const next = [...list, created];
@@ -461,15 +478,16 @@ async function createPkcePair(key: string) {
 export async function buildAccountAuthUrl(account: CloudAccount): Promise<string> {
   const meta = OAUTH_META[account.provider];
   const state = makeAccountState(account.provider, account.id);
+  const creds = resolveAccountCredentials(account);
   const googleType = account.provider === "gdrive" ? getEffectiveGoogleClientType(account) : undefined;
   const redirectUri = getOAuthRedirectUri(account.provider, googleType);
-  const googleSecret = account.clientSecret || (import.meta.env.VITE_GOOGLE_CLIENT_SECRET ?? "").trim();
+  const googleSecret = creds.clientSecret || "";
 
   // Google Desktop app clients ONLY support response_type=code on root loopback http://127.0.0.1:<port>.
   // Google Web application clients without a Client Secret fall back to Implicit `token` flow.
   if (account.provider === "gdrive" && googleType === "web" && !googleSecret) {
     const params = new URLSearchParams({
-      client_id: account.clientId,
+      client_id: creds.clientId,
       redirect_uri: redirectUri,
       response_type: "token",
       scope: meta.scope,
@@ -482,7 +500,7 @@ export async function buildAccountAuthUrl(account: CloudAccount): Promise<string
 
   const { challenge } = await createPkcePair(account.id);
   const params = new URLSearchParams({
-    client_id: account.clientId,
+    client_id: creds.clientId,
     redirect_uri: redirectUri,
     response_type: "code",
     scope: meta.scope,
@@ -553,16 +571,16 @@ export async function exchangeAccountOAuthCode(accountId: string, code: string) 
       /* ignore */
     }
   }
+  const creds = resolveAccountCredentials(acct);
   const googleType = acct.provider === "gdrive" ? getEffectiveGoogleClientType(acct) : undefined;
   const params: Record<string, string> = {
     grant_type: "authorization_code",
-    client_id: acct.clientId,
+    client_id: creds.clientId,
     code,
     redirect_uri: getOAuthRedirectUri(acct.provider, googleType),
     code_verifier: verifier,
   };
-  const secret = acct.clientSecret || (acct.provider === "gdrive" ? (import.meta.env.VITE_GOOGLE_CLIENT_SECRET ?? "").trim() : "");
-  if (secret) params.client_secret = secret;
+  if (creds.clientSecret) params.client_secret = creds.clientSecret;
 
   const data = await postTokenForm(TOKEN_ENDPOINTS[acct.provider], params);
   const profile = await fetchAccountProfile(acct.provider, data.access_token).catch(() => undefined);
@@ -575,13 +593,13 @@ export async function getValidAccountToken(accountId: string): Promise<string | 
   if (!acct?.accessToken) return null;
   if (!acct.expiresAt || Date.now() < acct.expiresAt - 120_000) return acct.accessToken;
   if (!acct.refreshToken) return null;
+  const creds = resolveAccountCredentials(acct);
   const params: Record<string, string> = {
     grant_type: "refresh_token",
-    client_id: acct.clientId,
+    client_id: creds.clientId,
     refresh_token: acct.refreshToken,
   };
-  const secret = acct.clientSecret || (acct.provider === "gdrive" ? (import.meta.env.VITE_GOOGLE_CLIENT_SECRET ?? "").trim() : "");
-  if (secret) params.client_secret = secret;
+  if (creds.clientSecret) params.client_secret = creds.clientSecret;
   const data = await postTokenForm(TOKEN_ENDPOINTS[acct.provider], params);
   saveAccountToken(accountId, data.access_token, data.expires_in, data.refresh_token || acct.refreshToken);
   return data.access_token as string;
@@ -1195,8 +1213,27 @@ interface OneDriveItem {
   lastModifiedDateTime?: string;
   folder?: object;
   file?: { mimeType?: string };
-  remoteItem?: { id?: string; folder?: object; size?: number };
+  parentReference?: { driveId?: string };
+  remoteItem?: { id?: string; folder?: object; size?: number; parentReference?: { driveId?: string } };
   "@microsoft.graph.downloadUrl"?: string;
+}
+
+function parseOneDrivePath(itemId: string): { driveId?: string; id: string } {
+  if (itemId.startsWith("drive:")) {
+    const first = itemId.indexOf(":");
+    const second = itemId.indexOf(":", first + 1);
+    if (second > first) {
+      return { driveId: itemId.slice(first + 1, second), id: itemId.slice(second + 1) };
+    }
+  }
+  return { id: itemId };
+}
+
+function oneDriveItemEndpoint(itemId: string): string {
+  const { driveId, id } = parseOneDrivePath(itemId);
+  return driveId
+    ? `https://graph.microsoft.com/v1.0/drives/${encodeURIComponent(driveId)}/items/${encodeURIComponent(id)}`
+    : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(id)}`;
 }
 
 export async function listOneDrive(token: string, itemId = "root"): Promise<CloudEntry[]> {
@@ -1204,8 +1241,8 @@ export async function listOneDrive(token: string, itemId = "root"): Promise<Clou
     itemId === "__shared_with_me__"
       ? "https://graph.microsoft.com/v1.0/me/drive/sharedWithMe?$top=200"
       : itemId === "root"
-        ? "https://graph.microsoft.com/v1.0/me/drive/root/children?$top=200&$select=id,name,size,lastModifiedDateTime,folder,file,@microsoft.graph.downloadUrl"
-        : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(itemId)}/children?$top=200&$select=id,name,size,lastModifiedDateTime,folder,file,@microsoft.graph.downloadUrl`;
+        ? "https://graph.microsoft.com/v1.0/me/drive/root/children?$top=200&$select=id,name,size,lastModifiedDateTime,folder,file,parentReference,remoteItem,@microsoft.graph.downloadUrl"
+        : `${oneDriveItemEndpoint(itemId)}/children?$top=200&$select=id,name,size,lastModifiedDateTime,folder,file,parentReference,remoteItem,@microsoft.graph.downloadUrl`;
   const all: OneDriveItem[] = [];
   while (nextUrl && all.length < 2000) {
     const res = await fetch(nextUrl, { headers: { Authorization: `Bearer ${token}` } });
@@ -1217,14 +1254,20 @@ export async function listOneDrive(token: string, itemId = "root"): Promise<Clou
   }
   const mapped: CloudEntry[] = all.slice(0, 2000).map((it) => {
     const isDir = Boolean(it.folder || it.remoteItem?.folder);
-    const id = it.remoteItem?.id || it.id;
+    const remoteDriveId = it.remoteItem?.parentReference?.driveId;
+    const rawId = it.remoteItem?.id || it.id;
+    const path = remoteDriveId
+      ? `drive:${remoteDriveId}:${rawId}`
+      : it.parentReference?.driveId && itemId.startsWith("drive:")
+        ? `drive:${it.parentReference.driveId}:${rawId}`
+        : rawId;
     return {
       name: it.name,
       dir: isDir,
       size: Number(it.size ?? it.remoteItem?.size) || 0,
       mtime: it.lastModifiedDateTime ? Date.parse(it.lastModifiedDateTime) || Date.now() : Date.now(),
-      path: id,
-      href: it["@microsoft.graph.downloadUrl"] || `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(id)}/content`,
+      path,
+      href: it["@microsoft.graph.downloadUrl"] || `${oneDriveItemEndpoint(path)}/content`,
       mime: it.file?.mimeType,
     };
   });
@@ -1245,7 +1288,7 @@ export async function listOneDrive(token: string, itemId = "root"): Promise<Clou
 }
 
 export async function downloadOneDrive(token: string, itemId: string): Promise<Blob> {
-  const res = await fetch(`https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(itemId)}/content`, {
+  const res = await fetch(`${oneDriveItemEndpoint(itemId)}/content`, {
     headers: { Authorization: `Bearer ${token}` },
   });
   if (res.status === 401) throw new Error("OneDrive session expired — sign in again.");
@@ -1342,16 +1385,16 @@ export async function resolveCloudDownloadTarget(
     if (cachedHref && cachedHref.startsWith("https://") && !cachedHref.includes("graph.microsoft.com")) {
       return { url: cachedHref, headers: {} };
     }
-    const r = await fetch(
-      `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(pathOrId)}?$select=@microsoft.graph.downloadUrl`,
-      { headers: { Authorization: `Bearer ${token}` } },
-    );
+    const base = oneDriveItemEndpoint(pathOrId);
+    const r = await fetch(`${base}?$select=@microsoft.graph.downloadUrl`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
     const data = await r.json();
     if (data["@microsoft.graph.downloadUrl"]) {
       return { url: data["@microsoft.graph.downloadUrl"], headers: {} };
     }
     return {
-      url: `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(pathOrId)}/content`,
+      url: `${base}/content`,
       headers: { Authorization: `Bearer ${token}` },
     };
   }
