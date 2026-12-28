@@ -31,6 +31,7 @@ import {
   parseOAuthCallback,
   saveAccountToken,
   upsertCloudAccount,
+  verifyGoogleDriveScope,
   type OAuthProvider,
 } from "@/lib/cloud";
 import { kindOf } from "@/lib/util";
@@ -290,6 +291,12 @@ export default function App() {
         return;
       }
       const fresh = getAccount(target.id)!;
+      if (provider === "gdrive" && fresh.accessToken) {
+        const okScope = await verifyGoogleDriveScope(fresh.accessToken);
+        if (!okScope) {
+          toast("Warning: Google Drive read permission wasn't granted — re-sign in and check the Drive box.", undefined, 7000);
+        }
+      }
       const mountId = ensureCloudMount({
         cloudProvider: provider,
         cloudId: fresh.id,

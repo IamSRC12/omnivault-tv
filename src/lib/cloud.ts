@@ -999,33 +999,144 @@ interface GDriveFile {
   mimeType: string;
   size?: string;
   modifiedTime?: string;
+  shortcutDetails?: {
+    targetId?: string;
+    targetMimeType?: string;
+  };
+}
+
+const GDRIVE_FOLDER_MIME = "application/vnd.google-apps.folder";
+const GDRIVE_SHORTCUT_MIME = "application/vnd.google-apps.shortcut";
+const GOOGLE_WORKSPACE_EXT: Record<string, string> = {
+  "application/vnd.google-apps.document": " (Google Doc)",
+  "application/vnd.google-apps.spreadsheet": " (Google Sheet)",
+  "application/vnd.google-apps.presentation": " (Google Slides)",
+};
+
+export async function verifyGoogleDriveScope(token: string): Promise<boolean> {
+  try {
+    const res = await fetch(`https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(token)}`);
+    if (!res.ok) return true; // don't false-alarm on transient network errors
+    const data = (await res.json()) as { scope?: string };
+    const scope = data.scope || "";
+    return scope.includes("drive.readonly") || scope.includes("/auth/drive");
+  } catch {
+    return true;
+  }
+}
+
+function mapGDriveFile(f: GDriveFile): CloudEntry {
+  const isShortcut = f.mimeType === GDRIVE_SHORTCUT_MIME;
+  const targetMime = isShortcut ? f.shortcutDetails?.targetMimeType : f.mimeType;
+  const targetId = isShortcut && f.shortcutDetails?.targetId ? f.shortcutDetails.targetId : f.id;
+  const isDir = targetMime === GDRIVE_FOLDER_MIME;
+  const suffix = !isDir && targetMime ? (GOOGLE_WORKSPACE_EXT[targetMime] ?? "") : "";
+  return {
+    name: `${f.name}${suffix}`,
+    dir: isDir,
+    size: Number(f.size) || 0,
+    mtime: f.modifiedTime ? Date.parse(f.modifiedTime) || Date.now() : Date.now(),
+    path: targetId,
+    href: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}?alt=media`,
+    mime: targetMime ?? f.mimeType,
+  };
+}
+
+async function fetchGDrivePaged(token: string, baseParams: Record<string, string>, maxItems = 2000): Promise<GDriveFile[]> {
+  const all: GDriveFile[] = [];
+  let pageToken = "";
+  do {
+    const params = new URLSearchParams({
+      ...baseParams,
+      pageSize: "500",
+      fields: "nextPageToken,files(id,name,mimeType,size,modifiedTime,shortcutDetails(targetId,targetMimeType))",
+      supportsAllDrives: "true",
+      includeItemsFromAllDrives: "true",
+    });
+    if (pageToken) params.set("pageToken", pageToken);
+    const res = await fetch(`https://www.googleapis.com/drive/v3/files?${params}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) throw new Error("Google Drive session expired — sign in again.");
+    if (!res.ok) throw new Error(`Google Drive API error (HTTP ${res.status}).`);
+    const data = (await res.json()) as { files?: GDriveFile[]; nextPageToken?: string };
+    if (data.files?.length) all.push(...data.files);
+    pageToken = data.nextPageToken || "";
+  } while (pageToken && all.length < maxItems);
+  return all.slice(0, maxItems);
 }
 
 export async function listGoogleDrive(token: string, folderId = "root"): Promise<CloudEntry[]> {
-  const q = `'${folderId.replace(/'/g, "\\'")}' in parents and trashed = false`;
-  const params = new URLSearchParams({
-    q,
-    fields: "files(id,name,mimeType,size,modifiedTime)",
-    pageSize: "200",
+  // Virtual folder: list Shared Drives
+  if (folderId === "__shared_drives__") {
+    const res = await fetch("https://www.googleapis.com/drive/v3/drives?pageSize=100", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.status === 401) throw new Error("Google Drive session expired — sign in again.");
+    if (!res.ok) throw new Error(`Google Drive Shared Drives error (HTTP ${res.status}).`);
+    const data = (await res.json()) as { drives?: { id: string; name: string }[] };
+    return (data.drives ?? []).map((d) => ({
+      name: d.name,
+      dir: true,
+      size: 0,
+      mtime: Date.now(),
+      path: `__drive__:${d.id}`,
+      href: d.id,
+      mime: GDRIVE_FOLDER_MIME,
+    }));
+  }
+
+  // Virtual folder: Shared with me
+  if (folderId === "__shared_with_me__") {
+    const files = await fetchGDrivePaged(token, {
+      q: "sharedWithMe = true and trashed = false",
+      orderBy: "folder,name_natural",
+    });
+    return files.map(mapGDriveFile);
+  }
+
+  // Shared Drive root folder
+  if (folderId.startsWith("__drive__:")) {
+    const driveId = folderId.slice("__drive__:".length);
+    const files = await fetchGDrivePaged(token, {
+      corpora: "drive",
+      driveId,
+      q: `'${driveId.replace(/'/g, "\\'")}' in parents and trashed = false`,
+      orderBy: "folder,name_natural",
+    });
+    return files.map(mapGDriveFile);
+  }
+
+  const files = await fetchGDrivePaged(token, {
+    q: `'${folderId.replace(/'/g, "\\'")}' in parents and trashed = false`,
     orderBy: "folder,name_natural",
-    supportsAllDrives: "true",
-    includeItemsFromAllDrives: "true",
   });
-  const res = await fetch(`https://www.googleapis.com/drive/v3/files?${params}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  });
-  if (res.status === 401) throw new Error("Google Drive session expired — sign in again.");
-  if (!res.ok) throw new Error(`Google Drive API error (HTTP ${res.status}).`);
-  const data = (await res.json()) as { files?: GDriveFile[] };
-  return (data.files ?? []).map((f) => ({
-    name: f.name,
-    dir: f.mimeType === "application/vnd.google-apps.folder",
-    size: Number(f.size) || 0,
-    mtime: f.modifiedTime ? Date.parse(f.modifiedTime) || Date.now() : Date.now(),
-    path: f.id,
-    href: `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(f.id)}?alt=media`,
-    mime: f.mimeType,
-  }));
+  const mapped = files.map(mapGDriveFile);
+
+  if (folderId === "root") {
+    const virtual: CloudEntry[] = [
+      {
+        name: "Shared with me",
+        dir: true,
+        size: 0,
+        mtime: Date.now(),
+        path: "__shared_with_me__",
+        href: "__shared_with_me__",
+        mime: GDRIVE_FOLDER_MIME,
+      },
+      {
+        name: "Shared Drives",
+        dir: true,
+        size: 0,
+        mtime: Date.now(),
+        path: "__shared_drives__",
+        href: "__shared_drives__",
+        mime: GDRIVE_FOLDER_MIME,
+      },
+    ];
+    return [...virtual, ...mapped];
+  }
+  return mapped;
 }
 
 export async function downloadGoogleDrive(token: string, fileId: string): Promise<Blob> {
@@ -1048,29 +1159,53 @@ interface OneDriveItem {
   lastModifiedDateTime?: string;
   folder?: object;
   file?: { mimeType?: string };
+  remoteItem?: { id?: string; folder?: object; size?: number };
   "@microsoft.graph.downloadUrl"?: string;
 }
 
 export async function listOneDrive(token: string, itemId = "root"): Promise<CloudEntry[]> {
-  const base =
-    itemId === "root"
-      ? "https://graph.microsoft.com/v1.0/me/drive/root/children"
-      : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(itemId)}/children`;
-  const res = await fetch(`${base}?$top=200&$select=id,name,size,lastModifiedDateTime,folder,file,@microsoft.graph.downloadUrl`, {
-    headers: { Authorization: `Bearer ${token}` },
+  let nextUrl =
+    itemId === "__shared_with_me__"
+      ? "https://graph.microsoft.com/v1.0/me/drive/sharedWithMe?$top=200"
+      : itemId === "root"
+        ? "https://graph.microsoft.com/v1.0/me/drive/root/children?$top=200&$select=id,name,size,lastModifiedDateTime,folder,file,@microsoft.graph.downloadUrl"
+        : `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(itemId)}/children?$top=200&$select=id,name,size,lastModifiedDateTime,folder,file,@microsoft.graph.downloadUrl`;
+  const all: OneDriveItem[] = [];
+  while (nextUrl && all.length < 2000) {
+    const res = await fetch(nextUrl, { headers: { Authorization: `Bearer ${token}` } });
+    if (res.status === 401) throw new Error("OneDrive session expired — sign in again.");
+    if (!res.ok) throw new Error(`OneDrive API error (HTTP ${res.status}).`);
+    const data = (await res.json()) as { value?: OneDriveItem[]; "@odata.nextLink"?: string };
+    if (data.value?.length) all.push(...data.value);
+    nextUrl = data["@odata.nextLink"] || "";
+  }
+  const mapped: CloudEntry[] = all.slice(0, 2000).map((it) => {
+    const isDir = Boolean(it.folder || it.remoteItem?.folder);
+    const id = it.remoteItem?.id || it.id;
+    return {
+      name: it.name,
+      dir: isDir,
+      size: Number(it.size ?? it.remoteItem?.size) || 0,
+      mtime: it.lastModifiedDateTime ? Date.parse(it.lastModifiedDateTime) || Date.now() : Date.now(),
+      path: id,
+      href: it["@microsoft.graph.downloadUrl"] || `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(id)}/content`,
+      mime: it.file?.mimeType,
+    };
   });
-  if (res.status === 401) throw new Error("OneDrive session expired — sign in again.");
-  if (!res.ok) throw new Error(`OneDrive API error (HTTP ${res.status}).`);
-  const data = (await res.json()) as { value?: OneDriveItem[] };
-  return (data.value ?? []).map((it) => ({
-    name: it.name,
-    dir: Boolean(it.folder),
-    size: Number(it.size) || 0,
-    mtime: it.lastModifiedDateTime ? Date.parse(it.lastModifiedDateTime) || Date.now() : Date.now(),
-    path: it.id,
-    href: it["@microsoft.graph.downloadUrl"] || `https://graph.microsoft.com/v1.0/me/drive/items/${encodeURIComponent(it.id)}/content`,
-    mime: it.file?.mimeType,
-  }));
+  if (itemId === "root") {
+    return [
+      {
+        name: "Shared with me",
+        dir: true,
+        size: 0,
+        mtime: Date.now(),
+        path: "__shared_with_me__",
+        href: "__shared_with_me__",
+      },
+      ...mapped,
+    ];
+  }
+  return mapped;
 }
 
 export async function downloadOneDrive(token: string, itemId: string): Promise<Blob> {
@@ -1094,7 +1229,8 @@ interface DropboxEntry {
 }
 
 export async function listDropbox(token: string, path = ""): Promise<CloudEntry[]> {
-  const res = await fetch("https://api.dropboxapi.com/2/files/list_folder", {
+  const all: DropboxEntry[] = [];
+  let res = await fetch("https://api.dropboxapi.com/2/files/list_folder", {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -1102,13 +1238,30 @@ export async function listDropbox(token: string, path = ""): Promise<CloudEntry[
     },
     body: JSON.stringify({
       path: path === "/" ? "" : path,
-      limit: 200,
+      limit: 500,
     }),
   });
   if (res.status === 401) throw new Error("Dropbox session expired — sign in again.");
   if (!res.ok) throw new Error(`Dropbox API error (HTTP ${res.status}).`);
-  const data = (await res.json()) as { entries?: DropboxEntry[] };
-  return (data.entries ?? [])
+  let data = (await res.json()) as { entries?: DropboxEntry[]; has_more?: boolean; cursor?: string };
+  if (data.entries?.length) all.push(...data.entries);
+
+  while (data.has_more && data.cursor && all.length < 2000) {
+    res = await fetch("https://api.dropboxapi.com/2/files/list_folder/continue", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ cursor: data.cursor }),
+    });
+    if (!res.ok) break;
+    data = (await res.json()) as { entries?: DropboxEntry[]; has_more?: boolean; cursor?: string };
+    if (data.entries?.length) all.push(...data.entries);
+  }
+
+  return all
+    .slice(0, 2000)
     .filter((e) => e[".tag"] !== "deleted")
     .map((e) => ({
       name: e.name,
@@ -1176,17 +1329,24 @@ export async function resolveCloudDownloadTarget(
   return { url: data.link as string, headers: {} };
 }
 
+function sortCloudEntries(entries: CloudEntry[]): CloudEntry[] {
+  return [...entries].sort((a, b) => {
+    if (a.dir !== b.dir) return a.dir ? -1 : 1;
+    return a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+  });
+}
+
 export async function listCloudFolder(provider: CloudProvider, cloudId: string, pathOrHref = ""): Promise<CloudEntry[]> {
   if (provider === "webdav") {
     const conn = getWebDavConn(cloudId);
     if (!conn) throw new Error("WebDAV account is no longer configured. Re-add it in Transfer → LAN & Cloud.");
-    return await listWebDav(conn, pathOrHref || conn.url);
+    return sortCloudEntries(await listWebDav(conn, pathOrHref || conn.url));
   }
   const token = await getValidAccountToken(cloudId);
   if (!token) throw new Error(`${getCloudDisplayName(provider)} is not signed in. Reconnect in Transfer → LAN & Cloud.`);
-  if (provider === "gdrive") return await listGoogleDrive(token, pathOrHref || "root");
-  if (provider === "onedrive") return await listOneDrive(token, pathOrHref || "root");
-  return await listDropbox(token, pathOrHref || "");
+  if (provider === "gdrive") return sortCloudEntries(await listGoogleDrive(token, pathOrHref || "root"));
+  if (provider === "onedrive") return sortCloudEntries(await listOneDrive(token, pathOrHref || "root"));
+  return sortCloudEntries(await listDropbox(token, pathOrHref || ""));
 }
 
 export async function downloadCloudFile(provider: CloudProvider, cloudId: string, pathOrHref: string): Promise<Blob> {

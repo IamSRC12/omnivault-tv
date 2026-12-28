@@ -6,6 +6,7 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
+import android.content.ComponentCallbacks2;
 import android.content.ContentResolver;
 import android.content.Context;
 import android.content.Intent;
@@ -15,6 +16,10 @@ import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.graphics.Bitmap;
 import android.graphics.Color;
+import android.media.MediaMetadata;
+import android.media.MediaScannerConnection;
+import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
@@ -69,10 +74,12 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -106,6 +113,7 @@ public class MainActivity extends Activity {
     private ValueCallback<Uri[]> filePathCallback;
     private WebConnectServer webConnectServer;
     private FtpServer ftpServer;
+    private MediaSession mediaSession;
     private long lastRootBackMs = 0L;
     private final Handler centerHandler = new Handler(Looper.getMainLooper());
     private volatile boolean nativeEnterPassthrough = false;
@@ -136,6 +144,7 @@ public class MainActivity extends Activity {
         webConnectServer = new WebConnectServer(this, new WebConnectServer.Callback() {
             @Override
             public void onFileUploaded(String filename, long size, String absolutePath) {
+                scanMediaFile(absolutePath);
                 notifyNativeUpload(filename, size, absolutePath);
                 runOnUiThread(() -> Toast.makeText(
                         MainActivity.this,
@@ -617,40 +626,150 @@ public class MainActivity extends Activity {
 
     private String queryMediaStore(String kind) throws Exception {
         JSONArray out = new JSONArray();
+        Set<String> seenPaths = new HashSet<>();
         ContentResolver cr = getContentResolver();
         Uri uri = "video".equals(kind) ? MediaStore.Video.Media.EXTERNAL_CONTENT_URI
                 : "audio".equals(kind) ? MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
                 : MediaStore.Images.Media.EXTERNAL_CONTENT_URI;
-        String[] cols = {
+        boolean isAudio = "audio".equals(kind);
+        boolean isVideo = "video".equals(kind);
+        List<String> colList = new ArrayList<>(Arrays.asList(
                 MediaStore.MediaColumns.DISPLAY_NAME,
                 MediaStore.MediaColumns.DATA,
                 MediaStore.MediaColumns.SIZE,
                 MediaStore.MediaColumns.DATE_MODIFIED
-        };
+        ));
+        if (isAudio || isVideo) colList.add("duration");
+        if (isAudio) {
+            colList.add("artist");
+            colList.add("album");
+        }
+        String[] cols = colList.toArray(new String[0]);
+        List<JSONObject> found = new ArrayList<>();
         try (Cursor c = cr.query(uri, cols, null, null, MediaStore.MediaColumns.DATE_MODIFIED + " DESC")) {
             if (c != null) {
                 int iName = c.getColumnIndex(MediaStore.MediaColumns.DISPLAY_NAME);
                 int iData = c.getColumnIndex(MediaStore.MediaColumns.DATA);
                 int iSize = c.getColumnIndex(MediaStore.MediaColumns.SIZE);
                 int iMod = c.getColumnIndex(MediaStore.MediaColumns.DATE_MODIFIED);
-                int count = 0;
-                while (c.moveToNext() && count < 500) {
+                int iDur = c.getColumnIndex("duration");
+                int iArtist = c.getColumnIndex("artist");
+                int iAlbum = c.getColumnIndex("album");
+                while (c.moveToNext() && found.size() < 800) {
                     String fullPath = iData >= 0 ? c.getString(iData) : null;
                     if (fullPath == null) continue;
                     File f = new File(fullPath);
-                    if (!f.exists()) continue;
+                    if (!f.exists() || !f.isFile()) continue;
+                    String canon;
+                    try { canon = f.getCanonicalPath(); } catch (Exception e) { canon = fullPath; }
+                    if (!seenPaths.add(canon)) continue;
                     JSONObject o = new JSONObject();
                     o.put("name", iName >= 0 && c.getString(iName) != null ? c.getString(iName) : f.getName());
                     o.put("path", fullPath);
                     o.put("parentPath", f.getParent() != null ? f.getParent() : "");
                     o.put("size", iSize >= 0 ? c.getLong(iSize) : f.length());
                     o.put("mtime", iMod >= 0 ? c.getLong(iMod) * 1000L : f.lastModified());
-                    out.put(o);
-                    count++;
+                    if (iDur >= 0 && c.getLong(iDur) > 0) o.put("duration", c.getLong(iDur));
+                    if (iArtist >= 0 && c.getString(iArtist) != null && !"<unknown>".equals(c.getString(iArtist))) {
+                        o.put("artist", c.getString(iArtist));
+                    }
+                    if (iAlbum >= 0 && c.getString(iAlbum) != null && !"<unknown>".equals(c.getString(iAlbum))) {
+                        o.put("album", c.getString(iAlbum));
+                    }
+                    found.add(o);
                 }
             }
+        } catch (Exception e) {
+            Log.w(TAG, "MediaStore query fallback to filesystem walk: " + e.getMessage());
         }
+
+        // Hybrid fast filesystem walk over common Internal roots + mounted USB/SD roots
+        List<File> roots = new ArrayList<>();
+        File internal = Environment.getExternalStorageDirectory();
+        if (internal != null && internal.isDirectory()) {
+            // Root-level media files (depth 0)
+            File[] rootFiles = internal.listFiles();
+            if (rootFiles != null) {
+                for (File rf : rootFiles) {
+                    if (rf.isFile() && matchesKind(rf.getName(), kind) && found.size() < 1200) {
+                        addMediaFileIfNew(rf, seenPaths, found);
+                    }
+                }
+            }
+            String[] commonDirs = {
+                    "Movies", "Download", "Music", "Audiobooks", "Podcasts",
+                    "DCIM", "Documents", "Video", "Notifications", "Ringtones", "Pictures"
+            };
+            for (String d : commonDirs) {
+                File sub = new File(internal, d);
+                if (sub.isDirectory()) roots.add(sub);
+            }
+        }
+        File storageDir = new File("/storage");
+        File[] mounts = storageDir.listFiles();
+        if (mounts != null) {
+            for (File m : mounts) {
+                String mn = m.getName();
+                if ("emulated".equals(mn) || "self".equals(mn) || !m.isDirectory() || !m.canRead()) continue;
+                roots.add(m);
+            }
+        }
+        for (File root : roots) {
+            if (found.size() >= 1200) break;
+            scanMediaHybrid(root, kind, seenPaths, found, 0, 1200);
+        }
+
+        found.sort((a, b) -> Long.compare(b.optLong("mtime", 0L), a.optLong("mtime", 0L)));
+        int limit = Math.min(found.size(), 800);
+        for (int i = 0; i < limit; i++) out.put(found.get(i));
         return out.toString();
+    }
+
+    private void addMediaFileIfNew(File f, Set<String> seenPaths, List<JSONObject> found) {
+        String canon;
+        try { canon = f.getCanonicalPath(); } catch (Exception e) { canon = f.getAbsolutePath(); }
+        if (!seenPaths.add(canon)) return;
+        try {
+            JSONObject o = new JSONObject();
+            o.put("name", f.getName());
+            o.put("path", f.getAbsolutePath());
+            o.put("parentPath", f.getParent() != null ? f.getParent() : "");
+            o.put("size", f.length());
+            o.put("mtime", f.lastModified());
+            found.add(o);
+        } catch (Exception ignored) {
+        }
+    }
+
+    private void scanMediaHybrid(File dir, String kind, Set<String> seenPaths, List<JSONObject> found, int depth, int max) {
+        if (dir == null || !dir.isDirectory() || depth > 5 || found.size() >= max) return;
+        String dn = dir.getName();
+        String dp = dir.getAbsolutePath();
+        if (dn.startsWith(".") || ".thumbnails".equals(dn) || ".cache".equals(dn)
+                || dp.contains("/Android/data") || dp.contains("/Android/obb")) {
+            return;
+        }
+        File[] files = dir.listFiles();
+        if (files == null) return;
+        for (File f : files) {
+            if (found.size() >= max) return;
+            String fn = f.getName();
+            if (fn.startsWith(".")) continue;
+            if (f.isDirectory()) {
+                if ("Android".equals(fn) || ".thumbnails".equals(fn) || ".cache".equals(fn)) continue;
+                scanMediaHybrid(f, kind, seenPaths, found, depth + 1, max);
+            } else if (matchesKind(fn, kind)) {
+                addMediaFileIfNew(f, seenPaths, found);
+            }
+        }
+    }
+
+    private void scanMediaFile(String path) {
+        if (path == null || path.isEmpty()) return;
+        try {
+            MediaScannerConnection.scanFile(this, new String[]{path}, null, null);
+        } catch (Exception ignored) {
+        }
     }
 
     private String listInstalledAppsFast() throws Exception {
@@ -1097,6 +1216,7 @@ public class MainActivity extends Activity {
                 res.put("path", outFile.getAbsolutePath());
                 res.put("name", outFile.getName());
                 res.put("size", done);
+                scanMediaFile(outFile.getAbsolutePath());
                 return res.toString();
             });
         }
@@ -1220,7 +1340,9 @@ public class MainActivity extends Activity {
             try {
                 File src = new File(srcPath);
                 File dst = new File(destDir, src.getName());
-                return copyRecursive(src, dst);
+                boolean ok = copyRecursive(src, dst);
+                if (ok) scanMediaFile(dst.getAbsolutePath());
+                return ok;
             } catch (Exception e) {
                 Log.w(TAG, "copyPath failed", e);
                 return false;
@@ -1232,12 +1354,119 @@ public class MainActivity extends Activity {
             try {
                 File src = new File(srcPath);
                 File dst = new File(destDir, src.getName());
-                if (src.renameTo(dst)) return true;
-                if (copyRecursive(src, dst)) return deleteRecursive(src);
+                if (src.renameTo(dst)) {
+                    scanMediaFile(dst.getAbsolutePath());
+                    return true;
+                }
+                if (copyRecursive(src, dst)) {
+                    boolean del = deleteRecursive(src);
+                    scanMediaFile(dst.getAbsolutePath());
+                    return del;
+                }
                 return false;
             } catch (Exception e) {
                 return false;
             }
+        }
+
+        @JavascriptInterface
+        public boolean openWith(String path, String mimeOverride) {
+            try {
+                if (path == null || path.isEmpty()) return false;
+                if (path.startsWith("http://") || path.startsWith("https://")) {
+                    Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                    String mime = (mimeOverride != null && !mimeOverride.isEmpty()) ? mimeOverride : "video/*";
+                    viewIntent.setDataAndType(Uri.parse(path), mime);
+                    viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    Intent chooser = Intent.createChooser(viewIntent, "Open with");
+                    chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                    startActivity(chooser);
+                    return true;
+                }
+                File f = new File(path);
+                if (!f.exists()) return false;
+                Uri uri = OmniFileProvider.uriForFile(f);
+                String mime = (mimeOverride != null && !mimeOverride.isEmpty()) ? mimeOverride : guessLocalMime(f.getName());
+                if (mime == null || mime.isEmpty()) mime = "*/*";
+                Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+                viewIntent.setDataAndType(uri, mime);
+                viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Intent chooser = Intent.createChooser(viewIntent, "Open with");
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(chooser);
+                return true;
+            } catch (Exception e) {
+                Log.w(TAG, "openWith failed: " + path, e);
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "No compatible app found to open this file", Toast.LENGTH_SHORT).show());
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean shareFile(String path) {
+            try {
+                if (path == null || path.isEmpty()) return false;
+                File f = new File(path);
+                if (!f.exists()) return false;
+                Uri uri = OmniFileProvider.uriForFile(f);
+                String mime = guessLocalMime(f.getName());
+                if (mime == null || mime.isEmpty()) mime = "*/*";
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType(mime);
+                send.putExtra(Intent.EXTRA_STREAM, uri);
+                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                Intent chooser = Intent.createChooser(send, "Share file");
+                chooser.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                startActivity(chooser);
+                return true;
+            } catch (Exception e) {
+                Log.w(TAG, "shareFile failed: " + path, e);
+                runOnUiThread(() -> Toast.makeText(MainActivity.this, "Could not share file", Toast.LENGTH_SHORT).show());
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void updateMediaPlaybackState(String title, String artist, boolean playing, long posMs, long durMs) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.LOLLIPOP) return;
+            runOnUiThread(() -> {
+                try {
+                    if (mediaSession == null) {
+                        mediaSession = new MediaSession(MainActivity.this, "OmniVaultTV");
+                        mediaSession.setCallback(new MediaSession.Callback() {
+                            @Override
+                            public void onPlay() { dispatchJsKey("MediaPlayPause"); }
+                            @Override
+                            public void onPause() { dispatchJsKey("MediaPlayPause"); }
+                            @Override
+                            public void onSkipToNext() { dispatchJsKey("MediaTrackNext"); }
+                            @Override
+                            public void onSkipToPrevious() { dispatchJsKey("MediaTrackPrevious"); }
+                            @Override
+                            public void onRewind() { dispatchJsKey("MediaRewind"); }
+                            @Override
+                            public void onFastForward() { dispatchJsKey("MediaFastForward"); }
+                        });
+                        mediaSession.setFlags(MediaSession.FLAG_HANDLES_MEDIA_BUTTONS | MediaSession.FLAG_HANDLES_TRANSPORT_CONTROLS);
+                    }
+                    MediaMetadata.Builder mb = new MediaMetadata.Builder()
+                            .putString(MediaMetadata.METADATA_KEY_TITLE, title != null ? title : "OmniVault")
+                            .putString(MediaMetadata.METADATA_KEY_ARTIST, artist != null ? artist : "");
+                    if (durMs > 0) mb.putLong(MediaMetadata.METADATA_KEY_DURATION, durMs);
+                    mediaSession.setMetadata(mb.build());
+                    long actions = PlaybackState.ACTION_PLAY_PAUSE | PlaybackState.ACTION_PLAY | PlaybackState.ACTION_PAUSE
+                            | PlaybackState.ACTION_SKIP_TO_NEXT | PlaybackState.ACTION_SKIP_TO_PREVIOUS
+                            | PlaybackState.ACTION_REWIND | PlaybackState.ACTION_FAST_FORWARD;
+                    PlaybackState ps = new PlaybackState.Builder()
+                            .setActions(actions)
+                            .setState(playing ? PlaybackState.STATE_PLAYING : PlaybackState.STATE_PAUSED, Math.max(0L, posMs), 1.0f)
+                            .build();
+                    mediaSession.setPlaybackState(ps);
+                    mediaSession.setActive(true);
+                } catch (Exception e) {
+                    Log.w(TAG, "updateMediaPlaybackState failed", e);
+                }
+            });
         }
 
         @JavascriptInterface
@@ -1434,8 +1663,8 @@ public class MainActivity extends Activity {
 
     private boolean matchesKind(String name, String kind) {
         String lower = name.toLowerCase(Locale.US);
-        if ("video".equals(kind)) return lower.matches(".*\\.(mp4|mkv|webm|mov|avi|m3u8|mpd|ts)$");
-        if ("audio".equals(kind)) return lower.matches(".*\\.(mp3|flac|wav|ogg|m4a|m4b|aac|opus)$");
+        if ("video".equals(kind)) return lower.matches(".*\\.(mp4|mkv|webm|avi|mov|m4v|ts|m2ts|flv|wmv|m3u8|mpd)$");
+        if ("audio".equals(kind)) return lower.matches(".*\\.(mp3|flac|wav|ogg|m4a|m4b|aac|opus|wma)$");
         if ("image".equals(kind)) return lower.matches(".*\\.(jpg|jpeg|png|gif|webp|bmp)$");
         return true;
     }
@@ -1718,6 +1947,18 @@ public class MainActivity extends Activity {
             }
             return true;
         }
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_NEXT) {
+            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                dispatchJsKey("MediaTrackNext");
+            }
+            return true;
+        }
+        if (keyCode == KeyEvent.KEYCODE_MEDIA_PREVIOUS) {
+            if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
+                dispatchJsKey("MediaTrackPrevious");
+            }
+            return true;
+        }
 
         return super.dispatchKeyEvent(event);
     }
@@ -1821,8 +2062,26 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (webView != null && (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE
+                || level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)) {
+            runOnUiThread(() -> {
+                if (webView != null) {
+                    webView.clearCache(false);
+                }
+            });
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         ioPool.shutdownNow();
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.LOLLIPOP && mediaSession != null) {
+            mediaSession.setActive(false);
+            mediaSession.release();
+            mediaSession = null;
+        }
         centerHandler.removeCallbacks(centerLongPressRunnable);
         centerDownActive = false;
         if (webConnectServer != null) {

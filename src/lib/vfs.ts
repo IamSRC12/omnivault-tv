@@ -67,6 +67,7 @@ const now = Date.now();
 
 export const nodes = new Map<string, VNode>();
 const pathIndex = new Map<string, string>();
+const childrenMap = new Map<string, Set<string>>();
 export const vfsStore = createStore({ v: 0, ejected: false, vaultOpen: false });
 const childrenCache = new Map<string, VNode[]>();
 export const bump = () => {
@@ -76,15 +77,34 @@ export const bump = () => {
 let nid = 1;
 
 function indexNode(node: VNode) {
+  const prev = nodes.get(node.id);
+  if (prev?.parent && prev.parent !== node.parent) {
+    childrenMap.get(prev.parent)?.delete(node.id);
+  }
+  if (prev?.realPath && prev.realPath !== node.realPath && pathIndex.get(prev.realPath) === node.id) {
+    pathIndex.delete(prev.realPath);
+  }
   nodes.set(node.id, node);
+  if (node.parent) {
+    let set = childrenMap.get(node.parent);
+    if (!set) {
+      set = new Set<string>();
+      childrenMap.set(node.parent, set);
+    }
+    set.add(node.id);
+  }
   if (node.realPath) pathIndex.set(node.realPath, node.id);
 }
 
 function unindexNode(id: string) {
   const prev = nodes.get(id);
+  if (prev?.parent) {
+    childrenMap.get(prev.parent)?.delete(id);
+  }
   if (prev?.realPath && pathIndex.get(prev.realPath) === id) {
     pathIndex.delete(prev.realPath);
   }
+  childrenMap.delete(id);
   nodes.delete(id);
 }
 
@@ -297,10 +317,19 @@ export function resolveImageUrl(n: VNode, w = 640, h = 360): string {
 export const VOLUMES = ["internal", "usb", "lan", "cloud", "archives", "vault", "trash"];
 
 export const get = (id: string) => nodes.get(id);
-export const children = (id: string) => {
+export const children = (id: string): VNode[] => {
   const hit = childrenCache.get(id);
   if (hit) return hit;
-  const arr = [...nodes.values()].filter((n) => n.parent === id);
+  const ids = childrenMap.get(id);
+  if (!ids || ids.size === 0) {
+    childrenCache.set(id, []);
+    return [];
+  }
+  const arr: VNode[] = [];
+  for (const k of ids) {
+    const node = nodes.get(k);
+    if (node) arr.push(node);
+  }
   childrenCache.set(id, arr);
   return arr;
 };

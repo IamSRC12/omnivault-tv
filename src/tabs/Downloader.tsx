@@ -47,18 +47,34 @@ const blocked = () => {
   return o.window !== "Any time" && !(h >= 1 && h < 7);
 };
 
+let dlTimer: number | null = null;
+function ensureDlTimer() {
+  if (dlTimer !== null) return;
+  dlTimer = window.setInterval(tickDownloads, 150);
+}
+function stopDlTimer() {
+  if (dlTimer !== null) {
+    window.clearInterval(dlTimer);
+    dlTimer = null;
+  }
+}
+
 export function enqueue(name: string, size: number, page: string, redirects: string[] = [], folder?: string, handoff = false) {
   const n = opts.get().segments;
   const id = did++;
   engine.set((s) => ({ selected: id, list: [{ id, name, url: redirects.at(-1) ?? `https://${page}/${name}`, size, segs: split(size, n, 0, name + id), n, status: blocked() ? "scheduled" : "active", folder: folder ?? folderFor(name), steals: 0, speed: 0, page, redirects, handoff }, ...s.list] }));
+  ensureDlTimer();
   toast(blocked() ? `${name} scheduled — waiting for window / Wi-Fi` : `Downloading ${name}`);
 }
 
-setInterval(() => {
+function tickDownloads() {
   const o = opts.get();
   const list = engine.get().list;
   const active = list.filter((d) => d.status === "active").length;
-  if (!list.some((d) => d.status === "active" || d.status === "scheduled")) return;
+  if (!list.some((d) => d.status === "active" || d.status === "scheduled")) {
+    stopDlTimer();
+    return;
+  }
   for (const d of list) {
     if (d.status === "scheduled") {
       if (!blocked()) patch(d.id, { status: "active" });
@@ -111,7 +127,11 @@ setInterval(() => {
       } else toast(`${name} saved to ${get(d.folder)?.name}`);
     } else patch(d.id, { segs, steals, speed: got / 0.15 });
   }
-}, 150);
+}
+
+engine.subscribe(() => {
+  if (engine.get().list.some((d) => d.status === "active" || d.status === "scheduled")) ensureDlTimer();
+});
 
 const normalizeUrl = (raw: string): string => {
   const trimmed = raw.trim();

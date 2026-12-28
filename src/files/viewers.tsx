@@ -6,6 +6,7 @@ import wasmUrl from "sql.js/dist/sql-wasm-browser.wasm?url";
 import { ChevronLeft, ChevronRight, FlipHorizontal2, FlipVertical2, Pause, Play, Redo2, RotateCw, Save, Undo2, ZoomIn, ZoomOut, FileWarning, Folder } from "lucide-react";
 import { Btn, Ltr, Screen, Seg } from "@/components/ui";
 import { focusFirst, useRemote } from "@/lib/dpad";
+import { isNativeRuntime, nativeOpenWith, nativeShareFile } from "@/lib/native";
 import { toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
 import { add, children, get, getBlob, getText, isWritable, mountZip, resolveImageUrl, sizeOf, uniqueName, update, vfsStore, VNode } from "@/lib/vfs";
@@ -293,13 +294,19 @@ class PdfBoundary extends Component<{ children: ReactNode }, { failed: boolean }
 }
 function PdfPages({ n }: { n: VNode }) {
   const wrap = useRef<HTMLDivElement>(null);
+  const toolbar = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const [doc, setDoc] = useState<pdfjs.PDFDocumentProxy | null>(null);
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(1);
-  const [mode, setMode] = useState<"Original" | "Night">("Original");
+  const [mode, setMode] = useState<"Original" | "Night" | "Sepia">("Original");
   const [failed, setFailed] = useState(false);
   const [boxSize, setBoxSize] = useState({ w: 1200, h: 640 });
+  const totalPages = doc?.numPages ?? 0;
+
+  useRemote("rew", () => setPage((p) => Math.max(1, p - 1)));
+  useRemote("ff", () => setPage((p) => (totalPages ? Math.min(totalPages, p + 1) : p)));
+
   useEffect(() => {
     let dead = false;
     (async () => {
@@ -333,33 +340,6 @@ function PdfPages({ n }: { n: VNode }) {
     return () => ro.disconnect();
   }, []);
   useEffect(() => {
-    if (!doc) return;
-    const onKey = (e: KeyboardEvent) => {
-      if (e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === "ArrowRight") {
-        setPage((p) => {
-          if (p < doc.numPages) {
-            e.preventDefault();
-            e.stopPropagation();
-            return p + 1;
-          }
-          return p;
-        });
-      } else if (e.key === "ArrowLeft") {
-        setPage((p) => {
-          if (p > 1) {
-            e.preventDefault();
-            e.stopPropagation();
-            return p - 1;
-          }
-          return p;
-        });
-      }
-    };
-    window.addEventListener("keydown", onKey, true);
-    return () => window.removeEventListener("keydown", onKey, true);
-  }, [doc]);
-  useEffect(() => {
     let task: pdfjs.RenderTask | null = null;
     let dead = false;
     doc
@@ -387,21 +367,86 @@ function PdfPages({ n }: { n: VNode }) {
       task?.cancel();
     };
   }, [doc, page, zoom, boxSize]);
+
   if (failed) return <Fallback />;
-  const filter = mode === "Night" ? "invert(.9) hue-rotate(180deg)" : "none";
+  const filter = mode === "Night" ? "invert(.9) hue-rotate(180deg)" : mode === "Sepia" ? "sepia(.45) contrast(.96)" : "none";
+
+  const onStageKey = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    const el = e.currentTarget;
+    if (e.key === "ArrowRight") {
+      if (zoom > 1.05 && el.scrollLeft + el.clientWidth < el.scrollWidth - 8) {
+        e.preventDefault();
+        e.stopPropagation();
+        el.scrollLeft += 120;
+      } else if (totalPages && page < totalPages) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPage((p) => p + 1);
+      }
+    } else if (e.key === "ArrowLeft") {
+      if (zoom > 1.05 && el.scrollLeft > 8) {
+        e.preventDefault();
+        e.stopPropagation();
+        el.scrollLeft -= 120;
+      } else if (page > 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        setPage((p) => p - 1);
+      }
+    } else if (e.key === "ArrowUp") {
+      if (el.scrollTop > 8) {
+        e.preventDefault();
+        e.stopPropagation();
+        el.scrollTop -= 120;
+      } else {
+        const firstBtn = toolbar.current?.querySelector<HTMLElement>("button:not([disabled])");
+        if (firstBtn) {
+          e.preventDefault();
+          e.stopPropagation();
+          firstBtn.focus({ preventScroll: true });
+        }
+      }
+    } else if (e.key === "ArrowDown") {
+      if (el.scrollTop + el.clientHeight < el.scrollHeight - 8) {
+        e.preventDefault();
+        e.stopPropagation();
+        el.scrollTop += 120;
+      }
+    }
+  };
+
   return (
     <div className="flex h-full flex-col gap-3">
-      <div className="flex items-center gap-2">
+      <div
+        ref={toolbar}
+        className="flex flex-wrap items-center gap-2"
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            e.stopPropagation();
+            wrap.current?.focus({ preventScroll: true });
+          }
+        }}
+      >
         <Btn sm disabled={page <= 1} onClick={() => setPage(page - 1)}><ChevronLeft size={14} /> Page</Btn>
         <span className="mono text-[0.93rem]">{page} / {doc?.numPages ?? "…"}</span>
-        <Btn sm data-autofocus disabled={!doc || page >= doc.numPages} onClick={() => setPage(page + 1)}>Page <ChevronRight size={14} /></Btn>
+        <Btn sm disabled={!doc || page >= doc.numPages} onClick={() => setPage(page + 1)}>Page <ChevronRight size={14} /></Btn>
         <Btn sm onClick={() => setZoom(Math.max(0.6, +(zoom - 0.2).toFixed(1)))} aria-label="Zoom out"><ZoomOut size={14} /></Btn>
         <Btn sm onClick={() => setZoom(Math.min(2.4, +(zoom + 0.2).toFixed(1)))} aria-label="Zoom in"><ZoomIn size={14} /></Btn>
-        <span className="ms-2 text-[0.78rem] text-muted">◀ / ▶ turn pages</span>
+        <Btn sm onClick={() => setZoom(1)}>Fit</Btn>
+        <span className="ms-2 text-[0.78rem] text-muted">▲ Toolbar · ◀/▶ Turn Pages (on page) · Back to close</span>
         <span className="flex-1" />
-        <Seg value={mode} options={["Original", "Night"] as const} onChange={setMode} />
+        <Seg value={mode} options={["Original", "Night", "Sepia"] as const} onChange={setMode} />
       </div>
-      <div ref={wrap} className="card flex min-h-0 flex-1 items-center justify-center overflow-auto p-3">
+      <div
+        ref={wrap}
+        data-focus
+        data-pdf-stage
+        data-autofocus
+        tabIndex={0}
+        onKeyDown={onStageKey}
+        className="card flex min-h-0 flex-1 items-center justify-center overflow-auto border-2 border-transparent p-3 focus:!border-ring"
+      >
         <canvas ref={canvas} className="mx-auto block rounded" style={{ filter }} />
       </div>
     </div>
@@ -605,6 +650,12 @@ function Host() {
                 <Btn sm onClick={() => step(-1)} aria-label="Previous"><ChevronLeft size={14} /></Btn>
                 <Btn sm data-ql data-autofocus onClick={open}>Open</Btn>
                 <Btn sm onClick={() => step(1)} aria-label="Next"><ChevronRight size={14} /></Btn>
+              </>
+            )}
+            {n.realPath && isNativeRuntime() && (
+              <>
+                <Btn sm onClick={() => { if (!nativeOpenWith(n.realPath!)) toast("No external app found for this file"); }}>Open With…</Btn>
+                <Btn sm onClick={() => { if (!nativeShareFile(n.realPath!)) toast("Could not open share dialog"); }}>Share</Btn>
               </>
             )}
             <Btn sm on={hex} onClick={() => setHex(!hex)}>Hex</Btn>

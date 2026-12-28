@@ -6,10 +6,15 @@ import {
   Bookmark,
   Film,
   FolderCheck,
+  Heart,
+  Maximize2,
   Moon,
   Music,
   Pause,
   Play,
+  RefreshCw,
+  Repeat,
+  Shuffle,
   SkipBack,
   SkipForward,
   SlidersVertical,
@@ -18,15 +23,16 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { Bar, Btn, Ltr, Seg, Toggle } from "@/components/ui";
+import { Bar, Btn, Ltr, Modal, Seg, Toggle } from "@/components/ui";
 import { hash32 } from "@/lib/art";
 import { useRemote } from "@/lib/dpad";
-import { getNativeMediaFilesAsync, isNativeRuntime } from "@/lib/native";
-import { adjustVolume, toast, ui } from "@/lib/store";
+import { getNativeMediaFilesAsync, isNativeRuntime, nativeOpenWith } from "@/lib/native";
+import { adjustVolume, createStore, toast, ui } from "@/lib/store";
 import { children, filesUnder, findOrCreateNativeNode, get, ingestFiles, nodes, pathString, resolveImageUrl, vfsStore, VNode } from "@/lib/vfs";
 import { fmtTime, kindOf } from "@/lib/util";
 import {
   BANDS,
+  cycleRepeat,
   EQ_PRESETS,
   getSpectrum,
   mediaAllow,
@@ -41,29 +47,40 @@ import {
   setRate,
   step,
   stopMusic,
+  toggleEqBypass,
+  toggleFavorite,
   toggleMusic,
+  toggleShuffle,
 } from "@/media/engine";
 import hero from "@/assets/hero.jpg";
 
 const mediaCache = new Map<"video" | "audio", VNode[]>();
+const mediaScan = createStore({ scanning: false, seq: 0 });
+export const triggerMediaRescan = () => mediaScan.set((s) => ({ seq: s.seq + 1 }));
 
 function useMediaLibrary(kind: "video" | "audio", active: boolean, allowKey: string, vfsVer: number) {
+  const scanSeq = mediaScan.use().seq;
   const [nativeItems, setNativeItems] = useState<VNode[]>(() => mediaCache.get(kind) ?? []);
   useEffect(() => {
     if (!active || !isNativeRuntime()) return;
     let alive = true;
-    void getNativeMediaFilesAsync(kind).then((list) => {
-      if (!alive) return;
-      const nodesList = list
-        .map((m) => get(findOrCreateNativeNode(m.path, m.name, m.size, m.mtime, "internal")))
-        .filter((x): x is VNode => Boolean(x));
-      mediaCache.set(kind, nodesList);
-      setNativeItems(nodesList);
-    });
+    mediaScan.set({ scanning: true });
+    void getNativeMediaFilesAsync(kind)
+      .then((list) => {
+        if (!alive) return;
+        const nodesList = list
+          .map((m) => get(findOrCreateNativeNode(m.path, m.name, m.size, m.mtime, "internal")))
+          .filter((x): x is VNode => Boolean(x));
+        mediaCache.set(kind, nodesList);
+        setNativeItems(nodesList);
+      })
+      .finally(() => {
+        if (alive) mediaScan.set({ scanning: false });
+      });
     return () => {
       alive = false;
     };
-  }, [kind, active]);
+  }, [kind, active, scanSeq, vfsVer]);
 
   return useMemo(() => {
     if (!active) return [];
@@ -253,16 +270,35 @@ function MusicView({ books }: { books: boolean }) {
   const vol = ui.use().volume;
   const [mutedPrev, setMutedPrev] = useState(80);
   const [panel, setPanel] = useState<"Lyrics" | "Equalizer" | "Queue">(books ? "Queue" : "Equalizer");
+  const [filter, setFilter] = useState<"all" | "folders" | "books" | "favs">(books ? "books" : "all");
+  const [q, setQ] = useState("");
+  const [fullNow, setFullNow] = useState(false);
   const isActive = ui.use().tab === "Media";
   const vfsVer = vfsStore.use().v;
   const allowKey = mediaAllow.use().folders.join(",");
   const audioAll = useMediaLibrary("audio", isActive, allowKey, vfsVer);
-  const list = useMemo(
-    () => audioAll.filter((n) => n.name.endsWith(".m4b") === books),
-    [audioAll, books],
-  );
+  const list = useMemo(() => {
+    const query = q.trim().toLowerCase();
+    return audioAll.filter((n) => {
+      if (filter === "books" && !n.name.endsWith(".m4b")) return false;
+      if (filter === "all" && n.name.endsWith(".m4b")) return false;
+      if (filter === "favs" && !m.favorites.includes(n.id)) return false;
+      if (query && !n.name.toLowerCase().includes(query)) return false;
+      return true;
+    });
+  }, [audioAll, filter, q, m.favorites]);
   const cur = get(m.queue[m.index]);
   const sleep = m.sleepAt ? Math.ceil((m.sleepAt - Date.now()) / 60000) : 0;
+  const isFav = cur ? m.favorites.includes(cur.id) : false;
+
+  useEffect(() => {
+    const onHw = (e: KeyboardEvent) => {
+      if (e.key === "MediaTrackNext") step(1);
+      else if (e.key === "MediaTrackPrevious") step(-1);
+    };
+    window.addEventListener("keydown", onHw);
+    return () => window.removeEventListener("keydown", onHw);
+  }, []);
 
   const move = (i: number, d: number) => {
     const q = [...m.queue];
@@ -274,7 +310,27 @@ function MusicView({ books }: { books: boolean }) {
 
   return (
     <div className="grid min-h-0 flex-1 grid-cols-[1fr_1.4fr] gap-5">
-      <div className="card min-h-0 overflow-auto p-2">
+      <div className="card flex min-h-0 flex-col overflow-hidden p-2">
+        <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1 pt-0.5">
+          <Seg
+            value={filter}
+            options={[
+              ["all", "All Tracks"],
+              ["folders", "Folders"],
+              ["books", "Audiobooks"],
+              ["favs", `Favorites (${m.favorites.length})`],
+            ]}
+            onChange={setFilter}
+          />
+          <input
+            type="search"
+            className="input ms-auto w-36 !py-1 text-[0.8rem]"
+            placeholder="Search…"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+          />
+        </div>
+        <div className="min-h-0 flex-1 overflow-auto">
         {list.map((n, i) => (
           <button
             key={n.id}
@@ -285,33 +341,40 @@ function MusicView({ books }: { books: boolean }) {
             <Art name={n.name} size={42} />
             <span className="min-w-0 flex-1">
               <span className="block truncate text-[1rem] font-semibold">{title(n)}</span>
-              <span className="block text-[0.82rem] text-muted">
-                {books && marks.pos[n.id]
+              <span className="block truncate text-[0.82rem] text-muted">
+                {filter === "books" && marks.pos[n.id]
                   ? `Resume at ${fmtTime(marks.pos[n.id].p)}`
-                  : n.blob || (n.realPath && isNativeRuntime())
-                    ? `${n.name.split(".").pop()!.toUpperCase()} · Local audio file`
-                    : `${n.name.split(".").pop()!.toUpperCase()} · Web Audio ambient synth`}
+                  : filter === "folders" && n.realPath
+                    ? n.realPath.split("/").slice(-2, -1)[0] || "Internal"
+                    : n.blob || (n.realPath && isNativeRuntime())
+                      ? `${n.name.split(".").pop()!.toUpperCase()} · Local audio`
+                      : `${n.name.split(".").pop()!.toUpperCase()} · Ambient synth`}
               </span>
             </span>
+            {m.favorites.includes(n.id) && <Heart size={13} className="shrink-0 text-accent" fill="currentColor" />}
             {cur?.id === n.id && m.playing && <span className="h-2 w-2 animate-pulse rounded-full bg-accent" />}
           </button>
         ))}
-        {!list.length && <div className="p-6 text-center text-[0.95rem] text-muted">No audio in your allowed folders.</div>}
+        {!list.length && <div className="p-6 text-center text-[0.95rem] text-muted">No matching audio tracks found.</div>}
+        </div>
       </div>
 
       <div className="card flex min-h-0 flex-col p-4">
-        <div className="flex items-center gap-3">
-          <Art name={cur?.name ?? "OmniVault Audio"} size={56} />
+        <div className="flex items-center gap-2">
+          <Art name={cur?.name ?? "OmniVault Audio"} size={54} />
           <div className="min-w-0 flex-1">
-            <div className="truncate text-[1.28rem] font-bold">{cur ? title(cur) : "Nothing playing"}</div>
-            <div className="mono text-[0.84rem] text-muted">
+            <div className="truncate text-[1.24rem] font-bold">{cur ? title(cur) : "Nothing playing"}</div>
+            <div className="mono text-[0.82rem] text-muted">
               {fmtTime(m.time)} / {fmtTime(m.duration)}
               {cur && m.synthMode && " · live synth"}
             </div>
           </div>
-          <div className="hidden w-[9.5rem] sm:block">
-            <SpectrumCanvas height={28} bars={16} />
-          </div>
+          <Btn sm on={isFav} disabled={!cur} aria-label="Toggle favorite" onClick={() => cur && toggleFavorite(cur.id)}>
+            <Heart size={14} fill={isFav ? "currentColor" : "none"} />
+          </Btn>
+          <Btn sm on={m.shuffle} aria-label="Shuffle" onClick={toggleShuffle}>
+            <Shuffle size={14} />
+          </Btn>
           <Btn onClick={() => step(-1)} aria-label="Previous">
             <SkipBack size={15} />
           </Btn>
@@ -324,6 +387,12 @@ function MusicView({ books }: { books: boolean }) {
           </Btn>
           <Btn onClick={() => step(1)} aria-label="Next">
             <SkipForward size={15} />
+          </Btn>
+          <Btn sm on={m.repeat !== "off"} aria-label={`Repeat: ${m.repeat}`} onClick={cycleRepeat}>
+            <Repeat size={14} />{m.repeat === "one" ? "1" : ""}
+          </Btn>
+          <Btn sm disabled={!cur} aria-label="Fullscreen Now Playing" onClick={() => setFullNow(true)}>
+            <Maximize2 size={14} />
           </Btn>
         </div>
 
@@ -374,6 +443,12 @@ function MusicView({ books }: { books: boolean }) {
         <div className="mb-3 flex flex-wrap items-center gap-1.5">
           <Seg value={panel} options={["Equalizer", "Lyrics", "Queue"] as const} onChange={setPanel} />
           <span className="flex-1" />
+          <Btn sm on={m.eqEnabled} onClick={toggleEqBypass}>
+            {m.eqEnabled ? "EQ ON" : "Direct"}
+          </Btn>
+          <Btn sm onClick={() => setRate(m.rate >= 2 ? 0.5 : +(m.rate + 0.25).toFixed(2))}>
+            {m.rate}×
+          </Btn>
           <Btn
             sm
             on={!!m.sleepAt}
@@ -384,24 +459,24 @@ function MusicView({ books }: { books: boolean }) {
           >
             <Moon size={13} /> {sleep ? `${sleep}m` : "Sleep"}
           </Btn>
+          {isNativeRuntime() && cur?.realPath && (
+            <Btn sm onClick={() => { if (!nativeOpenWith(cur.realPath!, "audio/*")) toast("No external audio player found"); }}>
+              Open With
+            </Btn>
+          )}
           {books && (
-            <>
-              <Btn sm onClick={() => setRate(m.rate >= 2 ? 0.75 : m.rate + 0.25)}>
-                {m.rate}×
-              </Btn>
-              <Btn
-                sm
-                disabled={!cur}
-                onClick={() => {
-                  resume.set((s) => ({
-                    marks: { ...s.marks, [cur!.id]: [...(s.marks[cur!.id] ?? []), Math.floor(m.time)] },
-                  }));
-                  toast("Audiobook bookmark saved");
-                }}
-              >
-                <Bookmark size={13} /> Mark
-              </Btn>
-            </>
+            <Btn
+              sm
+              disabled={!cur}
+              onClick={() => {
+                resume.set((s) => ({
+                  marks: { ...s.marks, [cur!.id]: [...(s.marks[cur!.id] ?? []), Math.floor(m.time)] },
+                }));
+                toast("Audiobook bookmark saved");
+              }}
+            >
+              <Bookmark size={13} /> Mark
+            </Btn>
           )}
         </div>
 
@@ -473,6 +548,45 @@ function MusicView({ books }: { books: boolean }) {
           )}
         </div>
       </div>
+      {fullNow && cur && (
+        <Modal title="Now Playing" onClose={() => setFullNow(false)} width={760}>
+          <div className="flex flex-col items-center gap-4 py-2 text-center">
+            <Art name={cur.name} size={170} />
+            <div>
+              <div className="text-[1.7rem] font-bold">{title(cur)}</div>
+              <div className="mono mt-0.5 text-[0.86rem] text-muted">
+                {cur.name.split(".").pop()!.toUpperCase()} · {fmtTime(m.time)} / {fmtTime(m.duration)} · {m.rate}×
+              </div>
+            </div>
+            <div className="w-full max-w-lg rounded-xl bg-black/30 px-4 py-2">
+              <SpectrumCanvas height={42} bars={32} />
+            </div>
+            <input
+              type="range"
+              aria-label="Seek"
+              className="w-full max-w-lg"
+              dir="ltr"
+              min={0}
+              max={m.duration || 1}
+              step={1}
+              value={m.time}
+              onChange={(e) => seekMusic(+e.target.value)}
+            />
+            <div className="flex flex-wrap items-center justify-center gap-2">
+              <Btn on={m.shuffle} onClick={toggleShuffle}><Shuffle size={15} /></Btn>
+              <Btn onClick={() => step(-1)}><SkipBack size={16} /></Btn>
+              <Btn kind="solid" onClick={toggleMusic}>{m.playing ? <Pause size={18} /> : <Play size={18} />}</Btn>
+              <Btn onClick={() => step(1)}><SkipForward size={16} /></Btn>
+              <Btn on={m.repeat !== "off"} onClick={cycleRepeat}><Repeat size={15} /> {m.repeat === "one" ? "1" : ""}</Btn>
+              <Btn on={isFav} onClick={() => toggleFavorite(cur.id)}><Heart size={15} fill={isFav ? "currentColor" : "none"} /></Btn>
+              <Btn on={m.eqEnabled} onClick={toggleEqBypass}>{m.eqEnabled ? "EQ ON" : "Direct"}</Btn>
+              {isNativeRuntime() && cur.realPath && (
+                <Btn onClick={() => { if (!nativeOpenWith(cur.realPath!, "audio/*")) toast("No external audio player found"); }}>Open With</Btn>
+              )}
+            </div>
+          </div>
+        </Modal>
+      )}
     </div>
   );
 }
@@ -483,6 +597,7 @@ export default function Media() {
   const res = resume.use();
   const { folders } = mediaAllow.use();
   const vfsVer = vfsStore.use().v;
+  const scan = mediaScan.use();
   const [view, setView] = useState<"video" | "music" | "books" | "folders">((params.view as "video") ?? "video");
   const file = useRef<HTMLInputElement>(null);
 
@@ -533,6 +648,12 @@ export default function Media() {
           </Btn>
         ))}
         <span className="flex-1" />
+        {isNativeRuntime() && (
+          <Btn sm onClick={() => { triggerMediaRescan(); toast("Rescanning storage for media…"); }}>
+            <RefreshCw size={14} className={scan.scanning ? "animate-spin" : ""} />{" "}
+            {scan.scanning ? "Scanning…" : view === "video" ? `Rescan (${videos.length})` : "Rescan"}
+          </Btn>
+        )}
         {/* Prominent opt-in Folder Allowlist button */}
         <Btn
           kind={view === "folders" ? "solid" : undefined}

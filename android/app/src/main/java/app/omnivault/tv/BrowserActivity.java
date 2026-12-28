@@ -34,6 +34,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
+import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
 import android.webkit.DownloadListener;
 import android.webkit.URLUtil;
@@ -315,7 +316,23 @@ public class BrowserActivity extends Activity {
         cursorBtn = makeBarButton(cursorMode ? "Cursor: ON" : "Cursor: OFF");
         cursorBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         cursorBtn.setPadding(dp(10), 0, dp(10), 0);
-        cursorBtn.setOnClickListener(v -> toggleCursorMode());
+        cursorBtn.setOnClickListener(v -> {
+            if (!cursorMode) {
+                cursorMode = true;
+                scrollMode = false;
+            } else if (!scrollMode) {
+                scrollMode = true;
+            } else {
+                cursorMode = false;
+                scrollMode = false;
+            }
+            updateCursorButtonLabel();
+            cursorView.setMode(scrollMode);
+            cursorView.setCursor(cursorX, cursorY, cursorMode);
+            cursorView.setVisibility(cursorMode ? View.VISIBLE : View.GONE);
+            if (cursorMode) webView.requestFocus();
+            Toast.makeText(this, !cursorMode ? "Cursor OFF" : (scrollMode ? "Scroll Mode (▲/▼ to scroll)" : "Cursor Mode (OK to click)"), Toast.LENGTH_SHORT).show();
+        });
         bar.addView(cursorBtn, barBtnLp(ViewGroup.LayoutParams.WRAP_CONTENT, dp(6)));
 
         urlInput = new EditText(this);
@@ -515,6 +532,7 @@ public class BrowserActivity extends Activity {
                     urlInput.setText(url);
                 }
                 progressBar.setVisibility(View.GONE);
+                injectCursorHoverHelper(view);
             }
         });
 
@@ -688,6 +706,7 @@ public class BrowserActivity extends Activity {
     private void showBrowserMenu() {
         String dlPath = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).getAbsolutePath();
         String[] items = new String[]{
+                (scrollMode ? "Switch to Pointer Cursor" : "Switch to Scroll Mode (\u21C5)"),
                 "Downloads (" + downloadHistory.size() + ")",
                 "Settings (AdBlock, Cursor, Cache)",
                 "Home (DuckDuckGo)",
@@ -696,9 +715,10 @@ public class BrowserActivity extends Activity {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle("OmniVault Browser")
                 .setItems(items, (d, which) -> {
-                    if (which == 0) showDownloadsDialog();
-                    else if (which == 1) showSettingsDialog(dlPath);
-                    else if (which == 2) {
+                    if (which == 0) toggleScrollMode();
+                    else if (which == 1) showDownloadsDialog();
+                    else if (which == 2) showSettingsDialog(dlPath);
+                    else if (which == 3) {
                         webView.loadUrl("https://duckduckgo.com");
                         webView.requestFocus();
                     } else finish();
@@ -1047,13 +1067,15 @@ public class BrowserActivity extends Activity {
     }
 
     private void toggleScrollMode() {
+        if (!cursorMode) cursorMode = true;
         scrollMode = !scrollMode;
         updateCursorButtonLabel();
         cursorView.setMode(scrollMode);
+        cursorView.setVisibility(View.VISIBLE);
         cursorView.triggerTapPulse();
         Toast.makeText(
                 this,
-                scrollMode ? "Scroll mode \u2014 \u25B2/\u25BC to scroll \u00B7 double-OK for cursor" : "Cursor mode",
+                scrollMode ? "Scroll mode \u2014 \u25B2/\u25BC to scroll \u00B7 Menu or top button for cursor" : "Cursor mode \u2014 OK to click",
                 Toast.LENGTH_SHORT
         ).show();
     }
@@ -1125,16 +1147,17 @@ public class BrowserActivity extends Activity {
                                 return true;
                             }
                             cursorY = Math.max(0f, cursorY - step);
-                            if (cursorY < dpF(48f)) {
-                                webView.scrollBy(0, -dp(28));
+                            if (cursorY < h * 0.12f) {
+                                webView.scrollBy(0, -dp(36));
                             }
                         } else if (keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
                             cursorY = Math.min(h - 1f, cursorY + step);
-                            if (cursorY > h - dpF(48f)) {
-                                webView.scrollBy(0, dp(28));
+                            if (cursorY > h * 0.88f) {
+                                webView.scrollBy(0, dp(36));
                             }
                         }
                         cursorView.setCursor(cursorX, cursorY, true);
+                        updateMagneticHover(cursorX, cursorY);
                     }
                 } else if (action == KeyEvent.ACTION_UP) {
                     cursorRepeat = 0;
@@ -1146,15 +1169,10 @@ public class BrowserActivity extends Activity {
                     || keyCode == KeyEvent.KEYCODE_ENTER
                     || keyCode == KeyEvent.KEYCODE_BUTTON_A) {
                 if (action == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) {
-                    long now = SystemClock.uptimeMillis();
-                    if (now - lastOkDownMs <= 420L) {
-                        lastOkDownMs = 0L;
+                    if (scrollMode) {
                         toggleScrollMode();
                     } else {
-                        lastOkDownMs = now;
-                        if (!scrollMode) {
-                            synthesizeTap(cursorX, cursorY);
-                        }
+                        synthesizeTap(cursorX, cursorY);
                     }
                 }
                 return true;
@@ -1174,15 +1192,81 @@ public class BrowserActivity extends Activity {
         return super.dispatchKeyEvent(event);
     }
 
+    private void injectCursorHoverHelper(WebView view) {
+        if (view == null) return;
+        String js = "(function(){"
+                + "if(window.__ovCursorInstalled)return;"
+                + "window.__ovCursorInstalled=true;"
+                + "var st=document.createElement('style');"
+                + "st.textContent='[data-ov-hover]{outline:2px solid #E5A952 !important;outline-offset:2px !important;border-radius:4px;}';"
+                + "document.head&&document.head.appendChild(st);"
+                + "window.__ovFindInteractive=function(cx,cy){"
+                + "var el=document.elementFromPoint(cx,cy);"
+                + "if(!el)return null;"
+                + "return el.closest('a,button,input,textarea,select,label,summary,[role=\"button\"],[role=\"link\"],[onclick],video')||el;"
+                + "};"
+                + "window.__ovHoverAt=function(cx,cy){"
+                + "var prev=document.querySelector('[data-ov-hover]');"
+                + "var el=window.__ovFindInteractive(cx,cy);"
+                + "if(prev&&prev!==el)prev.removeAttribute('data-ov-hover');"
+                + "if(el&&el!==document.body&&el!==document.documentElement)el.setAttribute('data-ov-hover','1');"
+                + "};"
+                + "document.addEventListener('click',function(){window.__ovLastClickAt=Date.now();},true);"
+                + "window.__ovSmartClick=function(cx,cy){"
+                + "var el=window.__ovFindInteractive(cx,cy);"
+                + "if(!el||el===document.body||el===document.documentElement)return 'none';"
+                + "var tag=(el.tagName||'').toLowerCase();"
+                + "if(tag==='input'||tag==='textarea'||el.isContentEditable){el.focus();return 'input';}"
+                + "var t0=window.__ovLastClickAt||0;"
+                + "setTimeout(function(){"
+                + "if((window.__ovLastClickAt||0)<=t0){"
+                + "try{el.click();}catch(e){try{el.dispatchEvent(new MouseEvent('click',{bubbles:true,cancelable:true,view:window}));}catch(e2){}}"
+                + "}"
+                + "},60);"
+                + "return 'pending';"
+                + "};"
+                + "})();";
+        view.evaluateJavascript(js, null);
+    }
+
+    private void updateMagneticHover(float x, float y) {
+        if (webView == null) return;
+        float wx = Math.max(0f, x - webView.getLeft());
+        float wy = Math.max(0f, y - webView.getTop());
+        float scale = webView.getScale() > 0f ? webView.getScale() : getResources().getDisplayMetrics().density;
+        float cx = wx / scale;
+        float cy = wy / scale;
+        webView.evaluateJavascript("window.__ovHoverAt&&window.__ovHoverAt(" + cx + "," + cy + ");", null);
+    }
+
     private void synthesizeTap(float x, float y) {
+        if (webView == null) return;
         cursorView.triggerTapPulse();
-        long downTime = SystemClock.uptimeMillis();
-        MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, x, y, 0);
-        MotionEvent up = MotionEvent.obtain(downTime, downTime + 45, MotionEvent.ACTION_UP, x, y, 0);
+        final float wx = Math.max(0f, x - webView.getLeft());
+        final float wy = Math.max(0f, y - webView.getTop());
+        final float scale = webView.getScale() > 0f ? webView.getScale() : getResources().getDisplayMetrics().density;
+        final float cx = wx / scale;
+        final float cy = wy / scale;
+
+        final long downTime = SystemClock.uptimeMillis();
+        final MotionEvent down = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, wx, wy, 0);
         webView.dispatchTouchEvent(down);
-        webView.dispatchTouchEvent(up);
         down.recycle();
-        up.recycle();
+
+        webView.postDelayed(() -> {
+            if (webView == null) return;
+            long upTime = SystemClock.uptimeMillis();
+            MotionEvent up = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, wx, wy, 0);
+            webView.dispatchTouchEvent(up);
+            up.recycle();
+        }, 45L);
+
+        webView.evaluateJavascript("window.__ovSmartClick&&window.__ovSmartClick(" + cx + "," + cy + ");", val -> {
+            if ("\"input\"".equals(val) && webView != null) {
+                InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT);
+            }
+        });
     }
 
     private void exitCustomView() {

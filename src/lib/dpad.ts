@@ -118,6 +118,22 @@ export function move(dir: "up" | "down" | "left" | "right") {
     if (dir === "up") return;
   }
 
+  // O(1) fast-path for ArrowUp/ArrowDown inside file lists (avoids full querySelectorAll layout thrash)
+  if ((dir === "up" || dir === "down") && cur.dataset.row && cur.dataset.pane !== undefined) {
+    const pane = cur.dataset.pane;
+    const rowWrap = cur.parentElement?.parentElement;
+    if (rowWrap && rowWrap.parentElement) {
+      const siblingWrap = dir === "down" ? rowWrap.nextElementSibling : rowWrap.previousElementSibling;
+      const nextBtn = siblingWrap?.querySelector<HTMLElement>(`[data-row][data-pane="${pane}"]`);
+      if (nextBtn && nextBtn.offsetParent !== null) {
+        ui.set({ lastInput: "key" });
+        nextBtn.focus({ preventScroll: true });
+        nextBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
+        return;
+      }
+    }
+  }
+
   // Single-pass geometry measurement (skip getComputedStyle() and second getBoundingClientRect() call)
   const inOverlay = overlayOpen();
   const candidates: { el: HTMLElement; rect: DOMRect }[] = [];

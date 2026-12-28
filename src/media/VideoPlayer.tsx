@@ -24,7 +24,7 @@ import {
 import { Btn, Layer } from "@/components/ui";
 import { hash32, rng } from "@/lib/art";
 import { focusFirst, useRemote } from "@/lib/dpad";
-import { isNativeRuntime, localFileStreamUrl } from "@/lib/native";
+import { isNativeRuntime, localFileStreamUrl, nativeOpenWith } from "@/lib/native";
 import { go, load, save, toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
 import { children, get } from "@/lib/vfs";
@@ -1084,6 +1084,17 @@ function Player({ id }: { id: string }) {
                     <span className="mono">{fmtTime(m)}</span>
                   </Btn>
                 ))}
+                {isNativeRuntime() && (node.realPath || node.url) && (
+                  <Btn
+                    sm
+                    onClick={() => {
+                      const target = node.realPath || node.url || "";
+                      if (!nativeOpenWith(target, "video/*")) toast("No external video player found");
+                    }}
+                  >
+                    Open With
+                  </Btn>
+                )}
                 <Btn sm onClick={() => player.set({ mode: "pip" })}>
                   <PictureInPicture2 size={14} /> PiP
                 </Btn>

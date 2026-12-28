@@ -52,15 +52,32 @@ const xfer = createStore({
 
 const genPin = () => String(1000 + Math.floor(Math.random() * 9000));
 
-setInterval(() => {
-  const s = xfer.get();
-  if (!s.server) return;
-  if (s.idle <= 1) {
-    getNativeBridge()?.stopWebConnect?.();
-    xfer.set({ server: false, serverUrl: "" });
-    toast("Web Connect stopped after being idle");
-  } else xfer.set({ idle: s.idle - 1 });
-}, 1000);
+let xferTimer: number | null = null;
+function ensureXferTimer() {
+  if (xferTimer !== null) return;
+  xferTimer = window.setInterval(() => {
+    const s = xfer.get();
+    if (!s.server) {
+      if (xferTimer !== null) {
+        window.clearInterval(xferTimer);
+        xferTimer = null;
+      }
+      return;
+    }
+    if (s.idle <= 1) {
+      getNativeBridge()?.stopWebConnect?.();
+      xfer.set({ server: false, serverUrl: "" });
+      toast("Web Connect stopped after being idle");
+      if (xferTimer !== null) {
+        window.clearInterval(xferTimer);
+        xferTimer = null;
+      }
+    } else xfer.set({ idle: s.idle - 1 });
+  }, 1000);
+}
+xfer.subscribe(() => {
+  if (xfer.get().server) ensureXferTimer();
+});
 
 interface ReceivedItem {
   id: string;
@@ -780,7 +797,7 @@ function LanCloud() {
       setLoadingAcct(acct.id);
       try {
         const items = await listCloudFolder(acct.provider, acct.id, acct.provider === "dropbox" ? "" : "root");
-        setPreviewEntries((prev) => ({ ...prev, [acct.id]: items.slice(0, 8) }));
+        setPreviewEntries((prev) => ({ ...prev, [acct.id]: items.slice(0, 12) }));
       } catch (err) {
         toast(`${acct.label}: ${err instanceof Error ? err.message : String(err)}`);
       } finally {
@@ -873,8 +890,20 @@ function LanCloud() {
                       {list.length} {list.length === 1 ? "account" : "accounts"}
                     </span>
                   </button>
-                  <Btn sm kind="primary" onClick={() => setModal({ provider: p })}>
-                    <Plus size={12} /> Add
+                  <Btn
+                    sm
+                    kind="primary"
+                    onClick={() => {
+                      const defaultId = getOAuthClientId(p);
+                      if (defaultId && !list.length) {
+                        const acct = upsertCloudAccount({ provider: p, clientId: defaultId, label: meta.label });
+                        setModal({ provider: p, account: acct });
+                      } else {
+                        setModal({ provider: p });
+                      }
+                    }}
+                  >
+                    <Plus size={12} /> {getOAuthClientId(p) && !list.length ? `Sign in` : "Add"}
                   </Btn>
                 </div>
 

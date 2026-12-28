@@ -9,8 +9,29 @@ const PALETTES: [string, string, string, string][] = [
   ["#111824", "#3d556e", "#a8c6dc", "#0b0f17"], // Alpine blue
 ];
 
+const MAX_ART_CACHE = 40;
+const MAX_HASH_CACHE = 200;
 const cache = new Map<string, string>();
 const hashCache = new Map<string, string>();
+
+function lruGet(map: Map<string, string>, key: string): string | undefined {
+  const val = map.get(key);
+  if (val !== undefined) {
+    map.delete(key);
+    map.set(key, val);
+  }
+  return val;
+}
+
+function lruSet(map: Map<string, string>, key: string, val: string, max: number) {
+  if (map.has(key)) map.delete(key);
+  map.set(key, val);
+  while (map.size > max) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
 
 export function hash32(s: string): number {
   let h = 2166136261;
@@ -130,7 +151,7 @@ export function drawArt(c: HTMLCanvasElement | OffscreenCanvas, seed: string, va
 /** Generate and cache a deterministic data URL for posters, album covers, and demo photos. */
 export function artUrl(seed: string, variant = 0, w = 640, h = 360): string {
   const key = `${seed}|${variant}|${w}x${h}`;
-  const hit = cache.get(key);
+  const hit = lruGet(cache, key);
   if (hit) return hit;
   if (typeof document === "undefined") return "";
   const c = document.createElement("canvas");
@@ -138,7 +159,7 @@ export function artUrl(seed: string, variant = 0, w = 640, h = 360): string {
   c.height = h;
   drawArt(c, seed, variant);
   const url = c.toDataURL("image/jpeg", 0.84);
-  cache.set(key, url);
+  lruSet(cache, key, url, MAX_ART_CACHE);
   return url;
 }
 
@@ -173,14 +194,14 @@ export function hamming(a: string, b: string): number {
 
 export function dHashOfSeed(seed: string, variant = 0): string {
   const key = `${seed}|${variant}`;
-  const hit = hashCache.get(key);
+  const hit = lruGet(hashCache, key);
   if (hit) return hit;
   const c = document.createElement("canvas");
   c.width = 320;
   c.height = 180;
   drawArt(c, seed, variant);
   const bits = dHash(c);
-  hashCache.set(key, bits);
+  lruSet(hashCache, key, bits, MAX_HASH_CACHE);
   return bits;
 }
 

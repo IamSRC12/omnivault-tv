@@ -49,6 +49,9 @@ export interface NativeMediaEntry {
   parentPath: string;
   size: number;
   mtime: number;
+  duration?: number;
+  artist?: string;
+  album?: string;
 }
 
 export interface NativeAppEntry {
@@ -269,6 +272,15 @@ export const nativeRename = (path: string, newName: string) => !!bridge()?.renam
 export const nativeDelete = (path: string) => !!bridge()?.deletePath(path);
 export const nativeCopy = (srcPath: string, destDir: string) => !!bridge()?.copyPath(srcPath, destDir);
 export const nativeMove = (srcPath: string, destDir: string) => !!bridge()?.movePath(srcPath, destDir);
+export const nativeOpenWith = (path: string, mimeOverride = "") => !!bridge()?.openWith?.(path, mimeOverride);
+export const nativeShareFile = (path: string) => !!bridge()?.shareFile?.(path);
+export const nativeUpdateMediaSession = (title: string, artist: string, playing: boolean, posMs: number, durMs: number) => {
+  try {
+    bridge()?.updateMediaPlaybackState?.(title, artist, playing, Math.max(0, Math.round(posMs)), Math.max(0, Math.round(durMs)));
+  } catch {
+    /* ignore */
+  }
+};
 
 export function getNativeInstalledApps(): NativeAppEntry[] {
   try {

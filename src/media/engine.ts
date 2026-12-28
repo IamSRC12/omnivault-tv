@@ -1,5 +1,5 @@
 import { hash32 } from "@/lib/art";
-import { fileUri, isNativeRuntime } from "@/lib/native";
+import { fileUri, isNativeRuntime, nativeUpdateMediaSession } from "@/lib/native";
 import { createStore, load, save, toast, ui } from "@/lib/store";
 import { children, get, nodes } from "@/lib/vfs";
 import { kindOf } from "@/lib/util";
@@ -53,6 +53,10 @@ export const music = createStore({
   visible: false,
   applyMs: 0,
   synthMode: false,
+  shuffle: load<boolean>("ov.shuffle", false),
+  repeat: load<"off" | "all" | "one">("ov.repeat", "all"),
+  favorites: load<string[]>("ov.audioFavs", []),
+  eqEnabled: load<boolean>("ov.eqEnabled", true),
 });
 
 let ctx: AudioContext | null = null;
@@ -257,36 +261,6 @@ function startProc(seedName: string, audiobook: boolean) {
   }, 75);
 }
 
-function ensureAudioEl(): HTMLAudioElement {
-  if (audio) return audio;
-  audio = new Audio();
-  audio.addEventListener("timeupdate", () => {
-    if (!music.get().synthMode && audio) {
-      const s = music.get();
-      music.set({ time: audio.currentTime, duration: audio.duration || s.duration });
-      const id = s.queue[s.index];
-      if (id && get(id)?.name.endsWith(".m4b")) savePos(id, audio.currentTime, audio.duration || 1);
-    }
-  });
-  audio.addEventListener("play", () => !music.get().synthMode && music.set({ playing: true }));
-  audio.addEventListener("pause", () => !music.get().synthMode && music.set({ playing: false }));
-  audio.addEventListener("ended", () => !music.get().synthMode && step(1));
-
-  // On Fire TV WebView, local file:// audio cannot be routed through Web Audio createMediaElementSource without CORS muting
-  if (!isNativeRuntime()) {
-    const c = ensureCtx();
-    if (c && bus && !mediaSrcBound) {
-      try {
-        c.createMediaElementSource(audio).connect(bus);
-        mediaSrcBound = true;
-      } catch {
-        /* ignore */
-      }
-    }
-  }
-  return audio;
-}
-
 function startTick() {
   if (tickTimer !== null) return;
   let last = performance.now();
@@ -320,7 +294,55 @@ function startTick() {
       music.set({ sleepAt: 0 });
       toast("Sleep timer ended — playback paused");
     }
-  }, 200);
+  }, 250);
+}
+
+function syncNativeSession() {
+  if (!isNativeRuntime()) return;
+  const s = music.get();
+  const id = s.queue[s.index];
+  const n = id ? get(id) : undefined;
+  if (!n) return;
+  nativeUpdateMediaSession(
+    n.name.replace(/\.[^.]+$/, ""),
+    n.parent ? get(n.parent)?.name ?? "OmniVault" : "OmniVault",
+    s.playing,
+    s.time * 1000,
+    (s.duration || 0) * 1000,
+  );
+}
+
+export function toggleShuffle() {
+  const next = !music.get().shuffle;
+  save("ov.shuffle", next);
+  music.set({ shuffle: next });
+}
+
+export function cycleRepeat() {
+  const cur = music.get().repeat;
+  const next: "off" | "all" | "one" = cur === "off" ? "all" : cur === "all" ? "one" : "off";
+  save("ov.repeat", next);
+  music.set({ repeat: next });
+}
+
+export function toggleFavorite(id: string) {
+  const favs = music.get().favorites;
+  const next = favs.includes(id) ? favs.filter((x) => x !== id) : [...favs, id];
+  save("ov.audioFavs", next);
+  music.set({ favorites: next });
+}
+
+export function toggleEqBypass() {
+  const next = !music.get().eqEnabled;
+  save("ov.eqEnabled", next);
+  music.set({ eqEnabled: next });
+  const c = ctx;
+  if (c && filters.length) {
+    const eq = next ? music.get().eq : EQ_PRESETS.Flat;
+    filters.forEach((f, i) => f.gain.setTargetAtTime(eq[i] ?? 0, c.currentTime, 0.008));
+    if (bassNode) bassNode.gain.setTargetAtTime(next ? music.get().bass : 0, c.currentTime, 0.008);
+  }
+  toast(next ? "10-Band EQ enabled" : "Direct audio (EQ bypass)");
 }
 
 export function playMusic(queue: string[], index = 0) {
@@ -346,19 +368,71 @@ export function playMusic(queue: string[], index = 0) {
   const startAt = isBook && saved && saved.p < saved.d - 2 ? saved.p : 0;
 
   if (n.blob || (n.realPath && isNativeRuntime())) {
-    // Play real user audio file (blob on web, direct file:// URI on Fire TV so the exact chosen track plays!)
-    const a = ensureAudioEl();
+    // Play real user audio file with safe fallback if WebView AudioContext rejects stream
+    if (!audio) {
+      audio = new Audio();
+      if (!isNativeRuntime()) audio.crossOrigin = "anonymous";
+      audio.addEventListener("loadedmetadata", () => {
+        if (audio && Number.isFinite(audio.duration)) {
+          music.set({ duration: audio.duration });
+          syncNativeSession();
+        }
+      });
+      audio.addEventListener("timeupdate", () => {
+        if (audio && !music.get().synthMode) {
+          const s = music.get();
+          music.set({ time: audio.currentTime, duration: audio.duration || s.duration });
+          const curId = s.queue[s.index];
+          if (curId && get(curId)?.name.endsWith(".m4b")) savePos(curId, audio.currentTime, audio.duration || 1);
+        }
+      });
+      audio.addEventListener("play", () => {
+        if (!music.get().synthMode) {
+          music.set({ playing: true });
+          syncNativeSession();
+        }
+      });
+      audio.addEventListener("pause", () => {
+        if (!music.get().synthMode) {
+          music.set({ playing: false });
+          syncNativeSession();
+        }
+      });
+      audio.addEventListener("ended", () => {
+        if (music.get().synthMode) return;
+        const st = music.get();
+        if (st.repeat === "one") {
+          seekMusic(0);
+          audio?.play().catch(() => {});
+        } else if (st.repeat === "all" || st.index < st.queue.length - 1) {
+          step(1);
+        } else {
+          pauseMusic();
+        }
+      });
+    }
+    // On Fire TV WebView, local file:// audio cannot be routed through createMediaElementSource without CORS muting
+    if (!isNativeRuntime() && !mediaSrcBound && music.get().eqEnabled && c && bus) {
+      try {
+        const src = c.createMediaElementSource(audio);
+        src.connect(bus);
+        mediaSrcBound = true;
+      } catch {
+        // Direct hardware audio fallback if WebView rejects createMediaElementSource
+        music.set({ eqEnabled: false });
+      }
+    }
     let url = urls.get(id);
     if (!url) {
       url = n.blob ? URL.createObjectURL(n.blob) : fileUri(n.realPath!);
       urls.set(id, url);
     }
-    a.src = url;
-    a.volume = Math.max(0, Math.min(1, ui.get().volume / 100));
-    a.playbackRate = music.get().rate;
-    a.currentTime = startAt;
+    audio.src = url;
+    audio.volume = Math.max(0, Math.min(1, ui.get().volume / 100));
+    audio.playbackRate = music.get().rate;
+    audio.currentTime = startAt;
     music.set({ queue, index, visible: true, playing: true, time: startAt, duration: 180, synthMode: false });
-    a.play().catch(() => {
+    audio.play().catch(() => {
       music.set({ playing: false });
       toast(`Could not play ${n.name}`);
     });
@@ -368,6 +442,7 @@ export function playMusic(queue: string[], index = 0) {
     music.set({ queue, index, visible: true, playing: true, time: startAt, duration: dur, synthMode: true });
     startProc(n.name, isBook);
   }
+  syncNativeSession();
   startTick();
 }
 
@@ -395,6 +470,7 @@ export function toggleMusic() {
     } else if (audio?.src) {
       audio.play().catch(() => {});
       music.set({ playing: true });
+      syncNativeSession();
     }
   }
 }
@@ -421,6 +497,7 @@ export function pauseMusic() {
   stopProc();
   audio?.pause();
   music.set({ playing: false });
+  syncNativeSession();
   cutBusAndSuspend();
 }
 
@@ -431,11 +508,18 @@ export function seekMusic(t: number) {
     audio.currentTime = clamped;
   }
   music.set({ time: clamped });
+  syncNativeSession();
 }
 
 export function step(d: number) {
   const s = music.get();
   if (!s.queue.length) return;
+  if (s.shuffle && s.queue.length > 1) {
+    let next = Math.floor(Math.random() * s.queue.length);
+    if (next === s.index) next = (next + 1) % s.queue.length;
+    playMusic(s.queue, next);
+    return;
+  }
   playMusic(s.queue, (s.index + d + s.queue.length) % s.queue.length);
 }
 

@@ -49,6 +49,9 @@ interface Window {
     deletePath: (path: string) => boolean;
     copyPath: (srcPath: string, destDir: string) => boolean;
     movePath: (srcPath: string, destDir: string) => boolean;
+    openWith?: (path: string, mimeOverride?: string) => boolean;
+    shareFile?: (path: string) => boolean;
+    updateMediaPlaybackState?: (title: string, artist: string, playing: boolean, posMs: number, durMs: number) => void;
     getInstalledApps: () => string;
     getInstalledAppsAsync?: (reqId: number) => void;
     openApp: (pkg: string) => boolean;

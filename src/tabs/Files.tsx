@@ -11,7 +11,7 @@ import { theme } from "@/lib/theme";
 import * as vfs from "@/lib/vfs";
 import { VNode } from "@/lib/vfs";
 import { getCloudDisplayName, resolveCloudDownloadTarget, type OAuthProvider } from "@/lib/cloud";
-import { callNativeAsync, isNativeRuntime } from "@/lib/native";
+import { callNativeAsync, isNativeRuntime, nativeOpenWith, nativeShareFile } from "@/lib/native";
 import { fmtDate, fmtSize, kindOf, toHex } from "@/lib/util";
 import { openItem, quickLook } from "@/media/engine";
 import { startJob } from "@/files/jobs";
@@ -346,13 +346,26 @@ function Pane({ idx, onOpen }: { idx: number; onOpen: (pane: number, n: VNode, s
   const [scrollTop, setScrollTop] = useState(0);
   const rafRef = useRef(0);
   useEffect(() => { setScrollTop(0); }, [dir]);
-  const windowing = view !== "Tree" && view !== "Grid" && list.length > 60;
-  const ROW_PX = view === "Large" ? 66 : 42;
-  const startIdx = windowing ? Math.max(0, Math.floor(scrollTop / ROW_PX) - 8) : 0;
-  const endIdx = windowing ? Math.min(list.length, startIdx + 30) : list.length;
+  const windowing = view !== "Tree" && view !== "Grid" && list.length > 40;
+  const gridWindowing = view === "Grid" && list.length > 40;
+  const treeFlat = view === "Tree" ? treeRows(dir, s.expanded) : [];
+  const treeWindowing = view === "Tree" && treeFlat.length > 40;
+  const ROW_PX = view === "Large" ? 66 : view === "Tree" ? 32 : 42;
+  const GRID_COLS = s.dual && s.split === "side" ? 3 : 6;
+  const GRID_ROW_PX = 114;
+  const activeWin = windowing || treeWindowing;
+  const totalRows = treeWindowing ? treeFlat.length : list.length;
+  const startIdx = activeWin ? Math.max(0, Math.floor(scrollTop / ROW_PX) - 8) : 0;
+  const endIdx = activeWin ? Math.min(totalRows, startIdx + 30) : totalRows;
   const visibleList = windowing ? list.slice(startIdx, endIdx) : list;
+  const visibleTree = treeWindowing ? treeFlat.slice(startIdx, endIdx) : treeFlat;
+  const gStartRow = gridWindowing ? Math.max(0, Math.floor(scrollTop / GRID_ROW_PX) - 2) : 0;
+  const gEndRow = gridWindowing ? Math.min(Math.ceil(list.length / GRID_COLS), gStartRow + 10) : Math.ceil(list.length / GRID_COLS);
+  const gStartIdx = gStartRow * GRID_COLS;
+  const gEndIdx = Math.min(list.length, gEndRow * GRID_COLS);
+  const visibleGrid = gridWindowing ? list.slice(gStartIdx, gEndIdx) : list;
   const onListScroll = (e: React.UIEvent<HTMLDivElement>) => {
-    if (!windowing) return;
+    if (!activeWin && !gridWindowing) return;
     const st = e.currentTarget.scrollTop;
     if (rafRef.current) cancelAnimationFrame(rafRef.current);
     rafRef.current = requestAnimationFrame(() => setScrollTop(st));
@@ -398,19 +411,20 @@ function Pane({ idx, onOpen }: { idx: number; onOpen: (pane: number, n: VNode, s
             </button>
           )}
           <div className={`${view === "Grid" ? `grid gap-2.5 p-1.5 ${s.dual && s.split === "side" ? "grid-cols-3" : "grid-cols-6"}` : ""} ${s.privacy && path[0]?.id === "vault" ? "blur-md select-none" : ""}`}>
-            {windowing && startIdx > 0 && <div style={{ height: startIdx * ROW_PX }} aria-hidden />}
+            {activeWin && startIdx > 0 && <div style={{ height: startIdx * ROW_PX }} aria-hidden />}
+            {gridWindowing && gStartRow > 0 && <div className="col-span-full" style={{ height: gStartRow * GRID_ROW_PX }} aria-hidden />}
             {view === "Tree"
-              ? treeRows(dir, s.expanded).map((r, ri) => (
+              ? visibleTree.map((r, ri) => (
                   <div key={r.n.id} className="flex items-center">
                     <div className="min-w-0 flex-1">
-                      <Row n={r.n} pane={idx} view={view} prefix={r.prefix} siblings={r.siblings} onOpen={open} autofocus={idx === s.focusPane && path.length <= 1 && ri === 0} />
+                      <Row n={r.n} pane={idx} view={view} prefix={r.prefix} siblings={r.siblings} onOpen={open} autofocus={idx === s.focusPane && path.length <= 1 && startIdx + ri === 0} />
                     </div>
                   </div>
                 ))
-              : visibleList.map((n, li) => (
+              : (view === "Grid" ? visibleGrid : visibleList).map((n, li) => (
                   <div key={n.id} className={view === "Grid" ? "" : "flex items-center gap-1"}>
                     <div className="min-w-0 flex-1">
-                      <Row n={n} pane={idx} view={view} siblings={siblings} onOpen={open} autofocus={idx === s.focusPane && path.length <= 1 && startIdx + li === 0} />
+                      <Row n={n} pane={idx} view={view} siblings={siblings} onOpen={open} autofocus={idx === s.focusPane && path.length <= 1 && (view === "Grid" ? gStartIdx + li : startIdx + li) === 0} />
                     </div>
                     {isTrash && view !== "Grid" && (
                       <>
@@ -420,7 +434,8 @@ function Pane({ idx, onOpen }: { idx: number; onOpen: (pane: number, n: VNode, s
                     )}
                   </div>
                 ))}
-            {windowing && endIdx < list.length && <div style={{ height: (list.length - endIdx) * ROW_PX }} aria-hidden />}
+            {activeWin && endIdx < totalRows && <div style={{ height: (totalRows - endIdx) * ROW_PX }} aria-hidden />}
+            {gridWindowing && gEndIdx < list.length && <div className="col-span-full" style={{ height: Math.ceil((list.length - gEndIdx) / GRID_COLS) * GRID_ROW_PX }} aria-hidden />}
           </div>
           {!list.length && (
             <div className="py-10 text-center text-[0.93rem] text-muted">
@@ -755,6 +770,29 @@ export default function Files() {
           onClose={() => setDlg(null)}
           items={[
             { label: "QuickLook", icon: <Eye size={16} />, disabled: !m0 || m0.dir, run: () => quickLook(m0!.id, listing(m0!.parent!).filter((x) => !x.dir).map((x) => x.id)) },
+            {
+              label: "Open With…",
+              icon: <AppWindow size={16} />,
+              disabled: !m0 || m0.dir,
+              run: () => {
+                if (!m0) return;
+                if (isNativeRuntime()) {
+                  if (m0.realPath) {
+                    if (!nativeOpenWith(m0.realPath)) toast("No compatible external app found");
+                  } else if (m0.cloudProvider && m0.cloudId) {
+                    void downloadCloudToDevice(m0).then(() => {
+                      const fresh = vfs.get(m0.id);
+                      if (fresh?.realPath) nativeOpenWith(fresh.realPath);
+                    });
+                  }
+                } else {
+                  openItem(m0.id, [m0.id]);
+                }
+              },
+            },
+            ...(isNativeRuntime() && m0?.realPath && !m0.dir
+              ? [{ label: "Share", icon: <Send size={16} />, run: () => { if (!nativeShareFile(m0.realPath!)) toast("Could not open share dialog"); } }]
+              : []),
             ...(m0?.cloudProvider && !m0.dir
               ? [{ label: "Download to /Download", icon: <Download size={16} />, run: () => void downloadCloudToDevice(m0) }]
               : []),
