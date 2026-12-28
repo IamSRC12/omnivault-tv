@@ -3,10 +3,10 @@ import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import PdfWorker from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?worker&inline";
 import initSqlJs, { type Database } from "sql.js";
 import wasmUrl from "sql.js/dist/sql-wasm-browser.wasm?url";
-import { ChevronLeft, ChevronRight, FlipHorizontal2, FlipVertical2, Pause, Play, Redo2, RotateCw, Save, Undo2, ZoomIn, ZoomOut, FileWarning, Folder } from "lucide-react";
+import { ChevronLeft, ChevronRight, Code2, ExternalLink, FlipHorizontal2, FlipVertical2, Pause, Play, Redo2, RefreshCw, RotateCw, Save, Undo2, ZoomIn, ZoomOut, FileWarning, Folder } from "lucide-react";
 import { Btn, Ltr, Screen, Seg } from "@/components/ui";
 import { focusFirst, useRemote } from "@/lib/dpad";
-import { isNativeRuntime, nativeOpenWith, nativeShareFile } from "@/lib/native";
+import { isNativeRuntime, localFileStreamUrl, nativeOpenWith, nativeShareFile } from "@/lib/native";
 import { toast, ui } from "@/lib/store";
 import { theme } from "@/lib/theme";
 import { add, children, get, getBlob, getText, isWritable, mountZip, resolveImageUrl, sizeOf, uniqueName, update, vfsStore, VNode } from "@/lib/vfs";
@@ -183,6 +183,184 @@ function TextView({ n }: { n: VNode }) {
   );
 }
 
+/* ---------- Dedicated Fullscreen HTML Viewer ---------- */
+function HtmlView({ n }: { n: VNode }) {
+  const [val, setVal] = useState("");
+  const [showSource, setShowSource] = useState(false);
+  const [zoom, setZoom] = useState(1);
+  const [reloadKey, setReloadKey] = useState(0);
+  const wrap = useRef<HTMLDivElement>(null);
+  const toolbar = useRef<HTMLDivElement>(null);
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const nativeUrl = isNativeRuntime() && n.realPath ? localFileStreamUrl(n.realPath) : "";
+
+  useEffect(() => {
+    if (nativeUrl && !showSource) return;
+    let dead = false;
+    void getBlob(n)
+      .then((b) => b.text())
+      .then((t) => {
+        if (!dead) setVal(t);
+      })
+      .catch(() => {
+        if (!dead) setVal("");
+      });
+    return () => {
+      dead = true;
+    };
+  }, [n.id, nativeUrl, showSource, reloadKey]);
+
+  const scrollFrameOrWrap = (dy: number): boolean => {
+    const fr = frameRef.current;
+    try {
+      const doc = fr?.contentDocument;
+      const win = fr?.contentWindow;
+      if (doc && win) {
+        const curY = win.scrollY;
+        const maxY = Math.max(0, doc.documentElement.scrollHeight - win.innerHeight);
+        if (dy < 0 && curY > 4) {
+          win.scrollBy({ top: dy, behavior: "auto" });
+          return true;
+        }
+        if (dy > 0 && curY < maxY - 4) {
+          win.scrollBy({ top: dy, behavior: "auto" });
+          return true;
+        }
+      }
+    } catch {
+      /* cross-origin sandbox fallback */
+    }
+    const el = wrap.current;
+    if (el) {
+      if (dy < 0 && el.scrollTop > 4) {
+        el.scrollTop += dy;
+        return true;
+      }
+      if (dy > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 4) {
+        el.scrollTop += dy;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (showSource) {
+    return (
+      <div className="flex h-full flex-col gap-2">
+        <div className="flex items-center gap-2">
+          <Btn sm kind="solid" onClick={() => setShowSource(false)}>
+            Rendered View
+          </Btn>
+          <span className="text-[0.82rem] text-muted">Viewing HTML source code</span>
+        </div>
+        <div className="min-h-0 flex-1">
+          <TextView n={n} />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex h-full flex-col gap-2.5">
+      <div
+        ref={toolbar}
+        className="flex flex-wrap items-center gap-2"
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            e.stopPropagation();
+            wrap.current?.focus({ preventScroll: true });
+          }
+        }}
+      >
+        <Btn sm onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.15).toFixed(2)))} aria-label="Zoom out">
+          <ZoomOut size={14} />
+        </Btn>
+        <Btn sm onClick={() => setZoom(1)}>
+          {Math.round(zoom * 100)}%
+        </Btn>
+        <Btn sm onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.15).toFixed(2)))} aria-label="Zoom in">
+          <ZoomIn size={14} />
+        </Btn>
+        <Btn sm onClick={() => setReloadKey((k) => k + 1)} aria-label="Reload page">
+          <RefreshCw size={14} /> Reload
+        </Btn>
+        {nativeUrl && window.OmniVaultNative?.openBrowser && (
+          <Btn sm kind="primary" onClick={() => window.OmniVaultNative?.openBrowser(nativeUrl)}>
+            <ExternalLink size={14} /> Open in TV Browser
+          </Btn>
+        )}
+        <span className="ms-2 text-[0.78rem] text-muted">▲ Toolbar · ▼/▲ Scroll · Back to close</span>
+        <span className="flex-1" />
+        <Btn sm onClick={() => setShowSource(true)}>
+          <Code2 size={14} /> View Source
+        </Btn>
+      </div>
+
+      <div
+        ref={wrap}
+        data-focus
+        data-autofocus
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if (e.key === "ArrowDown") {
+            if (scrollFrameOrWrap(140)) {
+              e.preventDefault();
+              e.stopPropagation();
+            }
+          } else if (e.key === "ArrowUp") {
+            if (scrollFrameOrWrap(-140)) {
+              e.preventDefault();
+              e.stopPropagation();
+            } else {
+              const firstBtn = toolbar.current?.querySelector<HTMLElement>("button:not([disabled])");
+              if (firstBtn) {
+                e.preventDefault();
+                e.stopPropagation();
+                firstBtn.focus({ preventScroll: true });
+              }
+            }
+          }
+        }}
+        className="card min-h-0 flex-1 overflow-auto rounded-2xl border-2 border-transparent bg-white focus:!border-ring"
+      >
+        <div
+          className="h-full w-full origin-top-left"
+          style={
+            zoom === 1
+              ? { width: "100%", height: "100%" }
+              : {
+                  width: `${(100 / zoom).toFixed(2)}%`,
+                  height: `${(100 / zoom).toFixed(2)}%`,
+                  transform: `scale(${zoom})`,
+                  transformOrigin: "top left",
+                }
+          }
+        >
+          {nativeUrl ? (
+            <iframe
+              key={`${n.id}-${reloadKey}`}
+              ref={frameRef}
+              title={n.name}
+              src={nativeUrl}
+              className="block h-full w-full border-0 bg-white"
+            />
+          ) : (
+            <iframe
+              key={`${n.id}-${reloadKey}`}
+              ref={frameRef}
+              title={n.name}
+              sandbox="allow-scripts allow-forms allow-popups"
+              srcDoc={val}
+              className="block h-full w-full border-0 bg-white"
+            />
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /* ---------- SQLite ---------- */
 let SQL: ReturnType<typeof initSqlJs> | null = null;
 function SqliteView({ n }: { n: VNode }) {
@@ -299,6 +477,7 @@ function PdfPages({ n }: { n: VNode }) {
   const [doc, setDoc] = useState<pdfjs.PDFDocumentProxy | null>(null);
   const [page, setPage] = useState(1);
   const [zoom, setZoom] = useState(1);
+  const [fitMode, setFitMode] = useState<"page" | "width">("page");
   const [mode, setMode] = useState<"Original" | "Night" | "Sepia">("Original");
   const [failed, setFailed] = useState(false);
   const [boxSize, setBoxSize] = useState({ w: 1200, h: 640 });
@@ -331,8 +510,14 @@ function PdfPages({ n }: { n: VNode }) {
     const el = wrap.current;
     if (!el) return;
     const measure = () => {
-      const r = el.getBoundingClientRect();
-      if (r.width > 10 && r.height > 10) setBoxSize({ w: r.width - 24, h: r.height - 24 });
+      const cs = getComputedStyle(el);
+      const padL = parseFloat(cs.paddingLeft) || 0;
+      const padR = parseFloat(cs.paddingRight) || 0;
+      const padT = parseFloat(cs.paddingTop) || 0;
+      const padB = parseFloat(cs.paddingBottom) || 0;
+      const w = Math.floor(el.clientWidth - padL - padR - 8);
+      const h = Math.floor(el.clientHeight - padT - padB - 8);
+      if (w > 10 && h > 10) setBoxSize({ w, h });
     };
     measure();
     const ro = new ResizeObserver(measure);
@@ -348,7 +533,10 @@ function PdfPages({ n }: { n: VNode }) {
         const c = canvas.current;
         if (!c || dead) return;
         const base = p.getViewport({ scale: 1 });
-        const fit = Math.min(boxSize.w / base.width, boxSize.h / base.height);
+        const fit =
+          fitMode === "width"
+            ? boxSize.w / base.width
+            : Math.min(boxSize.w / base.width, boxSize.h / base.height);
         const cssScale = Math.max(0.25, fit * zoom);
         const dpr = Math.min(2, window.devicePixelRatio || 1);
         const vp = p.getViewport({ scale: cssScale * dpr });
@@ -366,7 +554,20 @@ function PdfPages({ n }: { n: VNode }) {
       dead = true;
       task?.cancel();
     };
-  }, [doc, page, zoom, boxSize]);
+  }, [doc, page, zoom, fitMode, boxSize]);
+
+  const onFitClick = () => {
+    const el = wrap.current;
+    if (el) {
+      el.scrollTop = 0;
+      el.scrollLeft = 0;
+    }
+    if (zoom !== 1) {
+      setZoom(1);
+    } else {
+      setFitMode((m) => (m === "page" ? "width" : "page"));
+    }
+  };
 
   if (failed) return <Fallback />;
   const filter = mode === "Night" ? "invert(.9) hue-rotate(180deg)" : mode === "Sepia" ? "sepia(.45) contrast(.96)" : "none";
@@ -433,7 +634,9 @@ function PdfPages({ n }: { n: VNode }) {
         <Btn sm disabled={!doc || page >= doc.numPages} onClick={() => setPage(page + 1)}>Page <ChevronRight size={14} /></Btn>
         <Btn sm onClick={() => setZoom(Math.max(0.6, +(zoom - 0.2).toFixed(1)))} aria-label="Zoom out"><ZoomOut size={14} /></Btn>
         <Btn sm onClick={() => setZoom(Math.min(2.4, +(zoom + 0.2).toFixed(1)))} aria-label="Zoom in"><ZoomIn size={14} /></Btn>
-        <Btn sm onClick={() => setZoom(1)}>Fit</Btn>
+        <Btn sm on={zoom === 1} onClick={onFitClick}>
+          {zoom !== 1 ? "Reset Fit" : fitMode === "page" ? "Fit: Page" : "Fit: Width"}
+        </Btn>
         <span className="ms-2 text-[0.78rem] text-muted">▲ Toolbar · ◀/▶ Turn Pages (on page) · Back to close</span>
         <span className="flex-1" />
         <Seg value={mode} options={["Original", "Night", "Sepia"] as const} onChange={setMode} />
@@ -445,9 +648,9 @@ function PdfPages({ n }: { n: VNode }) {
         data-autofocus
         tabIndex={0}
         onKeyDown={onStageKey}
-        className="card flex min-h-0 flex-1 items-center justify-center overflow-auto border-2 border-transparent p-3 focus:!border-ring"
+        className="card flex min-h-0 flex-1 overflow-auto border-2 border-transparent p-3 focus:!border-ring"
       >
-        <canvas ref={canvas} className="mx-auto block rounded" style={{ filter }} />
+        <canvas ref={canvas} className="m-auto block shrink-0 rounded" style={{ filter }} />
       </div>
     </div>
   );
@@ -615,6 +818,7 @@ function Host() {
   else if (kind === "image") body = quick ? <QuickImage n={n} /> : <ImageView n={n} step={step} siblings={siblings.filter((s) => kindOf(get(s)?.name ?? "") === "image")} />;
   else if (kind === "pdf") body = <PdfBoundary key={id}><PdfPages n={n} /></PdfBoundary>;
   else if (kind === "db" && n.note !== "locked") body = <SqliteView key={id} n={n} />;
+  else if (["html", "htm"].includes(ext(n.name))) body = <HtmlView key={id} n={n} />;
   else if (kind === "text") body = quick ? <QuickText n={n} /> : <TextView key={id} n={n} />;
   else if (kind === "archive") body = <ArchiveList key={id} n={n} />;
   else if (kind === "apk") body = <ApkInspector name={n.name} size={n.size} />;

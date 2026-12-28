@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Check, Cloud, Copy, ExternalLink, FolderOpen, Globe, LogOut, Network, PackagePlus, PencilLine, Plus, RefreshCw, Server, ShieldCheck, Trash2, Upload, Wifi } from "lucide-react";
+import { Check, Cloud, Copy, ExternalLink, FolderOpen, Globe, LogOut, Network, PackagePlus, PencilLine, Plus, RefreshCw, Server, Settings2, ShieldCheck, Trash2, Upload, Wifi } from "lucide-react";
 import { Btn, Ltr, Modal, QR, Seg, Toggle } from "@/components/ui";
 import { createStore, go, toast, ui } from "@/lib/store";
 import { nativeInstallApk, promptNativeText } from "@/lib/native";
@@ -11,6 +11,7 @@ import {
   connectWebDav,
   getAccount,
   getActiveLoopbackPort,
+  getEffectiveClientCredentials,
   getEffectiveGoogleClientType,
   getOAuthClientId,
   getOAuthClientSource,
@@ -412,7 +413,7 @@ function WebDavModal({ onClose }: { onClose: () => void }) {
   );
 }
 
-function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; account?: CloudAccount; onClose: () => void }) {
+function OAuthModal({ provider, account, autoStart, onClose }: { provider: OAuthProvider; account?: CloudAccount; autoStart?: boolean; onClose: () => void }) {
   const meta = OAUTH_META[provider];
   const native = isNativeEnv();
   const [label, setLabel] = useState(() => account?.label ?? "");
@@ -428,6 +429,7 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState("");
   const abortRef = useRef<AbortController | null>(null);
+  const autoStartedRef = useRef(false);
   const redirectUri = getOAuthRedirectUri(provider, provider === "gdrive" ? clientType : undefined);
   const source = getOAuthClientSource(provider);
   const isGoogleDesktop = provider === "gdrive" && native && clientType === "desktop";
@@ -539,6 +541,13 @@ function OAuthModal({ provider, account, onClose }: { provider: OAuthProvider; a
     const val = await promptNativeText(fieldTitle, currentVal, hint);
     if (val !== null) setter(val.trim());
   };
+
+  useEffect(() => {
+    if (!autoStart || autoStartedRef.current) return;
+    if (!clientId.trim()) return;
+    autoStartedRef.current = true;
+    void signIn();
+  }, [autoStart]); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <Modal
@@ -757,7 +766,8 @@ function LanCloud() {
   const cs = cloudStore.use();
   vfsStore.use();
   const [webdavOpen, setWebdavOpen] = useState(false);
-  const [modal, setModal] = useState<null | { provider: OAuthProvider; account?: CloudAccount }>(null);
+  const [modal, setModal] = useState<null | { provider: OAuthProvider; account?: CloudAccount; autoStart?: boolean }>(null);
+  const [busyProvider, setBusyProvider] = useState<OAuthProvider | null>(null);
   const [openProviders, setOpenProviders] = useState<Record<OAuthProvider, boolean>>({
     gdrive: true,
     onedrive: true,
@@ -833,6 +843,50 @@ function LanCloud() {
     toast(`Removed ${displayName}`);
   };
 
+  const directSignIn = async (p: OAuthProvider, existing?: CloudAccount) => {
+    const creds = getEffectiveClientCredentials(p);
+    const useId = existing?.clientId.trim() || creds.clientId;
+    if (!useId) {
+      setModal({ provider: p, account: existing });
+      return;
+    }
+    const useSecret = existing?.clientSecret?.trim() || creds.clientSecret;
+    const acct =
+      existing ??
+      upsertCloudAccount({
+        provider: p,
+        clientId: useId,
+        clientSecret: useSecret,
+        label: OAUTH_META[p].label,
+        clientType: p === "gdrive" ? (isNativeEnv() && useSecret ? "desktop" : "web") : undefined,
+      });
+
+    // OneDrive on TV uses QR Device Code flow inside the modal (auto-started)
+    if (p === "onedrive" && isNativeEnv()) {
+      setModal({ provider: p, account: acct, autoStart: true });
+      return;
+    }
+
+    // Google Desktop app requires a Client Secret before launching loopback auth
+    if (p === "gdrive" && isNativeEnv() && getEffectiveGoogleClientType(acct) === "desktop" && !useSecret) {
+      setModal({ provider: p, account: acct });
+      return;
+    }
+    setBusyProvider(p);
+    try {
+      const res = await openAccountOAuth(acct);
+      if (res.mode === "popup" && res.blocked) {
+        toast("Popup blocked — allow popups and try again.");
+      } else {
+        toast(`Opening ${OAUTH_META[p].label} sign-in…`);
+      }
+    } catch (e) {
+      toast(`${OAUTH_META[p].label}: ${e instanceof Error ? e.message : String(e)}`);
+    } finally {
+      setBusyProvider(null);
+    }
+  };
+
   return (
     <div className="grid min-h-0 flex-1 grid-cols-2 gap-5">
       <div className="card flex min-h-0 flex-col p-4">
@@ -890,21 +944,30 @@ function LanCloud() {
                       {list.length} {list.length === 1 ? "account" : "accounts"}
                     </span>
                   </button>
-                  <Btn
-                    sm
-                    kind="primary"
-                    onClick={() => {
-                      const defaultId = getOAuthClientId(p);
-                      if (defaultId && !list.length) {
-                        const acct = upsertCloudAccount({ provider: p, clientId: defaultId, label: meta.label });
-                        setModal({ provider: p, account: acct });
-                      } else {
-                        setModal({ provider: p });
-                      }
-                    }}
-                  >
-                    <Plus size={12} /> {getOAuthClientId(p) && !list.length ? `Sign in` : "Add"}
-                  </Btn>
+                  {getEffectiveClientCredentials(p).clientId ? (
+                    <>
+                      <Btn
+                        sm
+                        kind="primary"
+                        disabled={busyProvider === p}
+                        onClick={() => void directSignIn(p)}
+                      >
+                        <ExternalLink size={12} /> {busyProvider === p ? "Opening…" : `Sign in with ${meta.label.split(" ")[0]}`}
+                      </Btn>
+                      <Btn
+                        sm
+                        title="Custom Keys / Advanced OAuth Client ID"
+                        aria-label={`Custom ${meta.label} keys`}
+                        onClick={() => setModal({ provider: p })}
+                      >
+                        <Settings2 size={12} />
+                      </Btn>
+                    </>
+                  ) : (
+                    <Btn sm kind="primary" onClick={() => setModal({ provider: p })}>
+                      <Plus size={12} /> Connect
+                    </Btn>
+                  )}
                 </div>
 
                 {expanded && (
@@ -934,7 +997,7 @@ function LanCloud() {
                             {authed ? (
                               <Btn sm kind="solid" onClick={() => openAccountInFiles(acct)}>Open ›</Btn>
                             ) : (
-                              <Btn sm kind="solid" onClick={() => setModal({ provider: p, account: acct })}>Sign in</Btn>
+                              <Btn sm kind="solid" onClick={() => void directSignIn(p, acct)}>Sign in</Btn>
                             )}
                           </div>
 
@@ -945,7 +1008,7 @@ function LanCloud() {
                               </div>
                               <div className="flex flex-wrap gap-1.5">
                                 {authed && <Btn sm kind="primary" onClick={() => openAccountInFiles(acct)}>Browse All Files</Btn>}
-                                <Btn sm onClick={() => setModal({ provider: p, account: acct })}>
+                                <Btn sm onClick={() => (authed ? setModal({ provider: p, account: acct }) : void directSignIn(p, acct))}>
                                   {authed ? "Edit / Re-sign in" : "Sign in"}
                                 </Btn>
                                 {authed && (
@@ -998,7 +1061,7 @@ function LanCloud() {
       </div>
 
       {webdavOpen && <WebDavModal onClose={() => setWebdavOpen(false)} />}
-      {modal && <OAuthModal provider={modal.provider} account={modal.account} onClose={() => setModal(null)} />}
+      {modal && <OAuthModal provider={modal.provider} account={modal.account} autoStart={modal.autoStart} onClose={() => setModal(null)} />}
     </div>
   );
 }

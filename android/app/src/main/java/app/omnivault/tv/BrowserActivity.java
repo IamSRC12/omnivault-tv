@@ -61,9 +61,11 @@ import java.net.HttpURLConnection;
 import java.net.URL;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -460,10 +462,30 @@ public class BrowserActivity extends Activity {
         }
 
         wv.setWebViewClient(new WebViewClient() {
+            private WebResourceResponse interceptLocalFile(Uri uri) {
+                if (uri == null || !"appassets.omnivault.local".equals(uri.getHost())) return null;
+                if (!"/__local".equals(uri.getPath())) return null;
+                String filePath = uri.getQueryParameter("path");
+                if (filePath == null || filePath.isEmpty()) return null;
+                File f = new File(filePath);
+                if (!f.exists() || !f.isFile() || !f.canRead()) return null;
+                try {
+                    String mime = MainActivity.guessLocalMime(f.getName());
+                    String encoding = (mime.startsWith("text/") || "application/javascript".equals(mime) || "application/json".equals(mime) || "application/xml".equals(mime)) ? "UTF-8" : null;
+                    Map<String, String> headers = new HashMap<>();
+                    headers.put("Cache-Control", "no-store");
+                    return new WebResourceResponse(mime, encoding, 200, "OK", headers, new java.io.FileInputStream(f));
+                } catch (Exception e) {
+                    return null;
+                }
+            }
+
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
-                if (adBlockEnabled && request != null && request.getUrl() != null) {
-                    if (isBlockedUrl(request.getUrl())) {
+                if (request != null && request.getUrl() != null) {
+                    WebResourceResponse local = interceptLocalFile(request.getUrl());
+                    if (local != null) return local;
+                    if (adBlockEnabled && isBlockedUrl(request.getUrl())) {
                         onAdBlocked();
                         return emptyResponse();
                     }
@@ -473,8 +495,11 @@ public class BrowserActivity extends Activity {
 
             @Override
             public WebResourceResponse shouldInterceptRequest(WebView view, String url) {
-                if (adBlockEnabled && url != null) {
-                    if (isBlockedUrl(Uri.parse(url))) {
+                if (url != null) {
+                    Uri parsed = Uri.parse(url);
+                    WebResourceResponse local = interceptLocalFile(parsed);
+                    if (local != null) return local;
+                    if (adBlockEnabled && isBlockedUrl(parsed)) {
                         onAdBlocked();
                         return emptyResponse();
                     }

@@ -192,6 +192,42 @@ cloudStore.get().webdavs.forEach((w) => {
 
 /* ---------- OAuth Client ID & Token helpers ---------- */
 
+function readEnvClientSecret(p: OAuthProvider): string | undefined {
+  if (p !== "gdrive") return undefined;
+  const s = (import.meta.env.VITE_GOOGLE_CLIENT_SECRET ?? "").trim();
+  return s || undefined;
+}
+
+export function getEffectiveClientCredentials(provider: OAuthProvider): {
+  clientId: string;
+  clientSecret?: string;
+  source: "env" | "account" | "none";
+} {
+  const envId = readEnvClientId(provider);
+  if (envId) {
+    return {
+      clientId: envId,
+      clientSecret: readEnvClientSecret(provider),
+      source: "env",
+    };
+  }
+  const savedList = cloudStore.get().accounts.filter((a) => a.provider === provider && a.clientId.trim());
+  const withSecret = savedList.find((a) => a.clientSecret?.trim());
+  const chosen = withSecret ?? savedList[0];
+  if (chosen) {
+    return {
+      clientId: chosen.clientId.trim(),
+      clientSecret: chosen.clientSecret?.trim() || undefined,
+      source: "account",
+    };
+  }
+  const legacyStored = (cloudStore.get().oauthClients[provider] ?? "").trim();
+  if (legacyStored) {
+    return { clientId: legacyStored, source: "account" };
+  }
+  return { clientId: "", source: "none" };
+}
+
 export function getOAuthClientId(provider: OAuthProvider): string {
   const stored = (cloudStore.get().oauthClients[provider] ?? "").trim();
   if (stored) return stored;

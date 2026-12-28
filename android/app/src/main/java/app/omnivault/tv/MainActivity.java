@@ -480,6 +480,7 @@ public class MainActivity extends Activity {
     private WebResourceResponse buildLocalFileResponse(File f, Map<String, String> reqHeaders) {
         try {
             String mime = guessLocalMime(f.getName());
+            String encoding = (mime.startsWith("text/") || "application/javascript".equals(mime) || "application/json".equals(mime) || "application/xml".equals(mime)) ? "UTF-8" : null;
             long totalLen = f.length();
             Map<String, String> headers = new HashMap<>();
             headers.put("Access-Control-Allow-Origin", APP_ORIGIN);
@@ -537,21 +538,25 @@ public class MainActivity extends Activity {
                         };
                         headers.put("Content-Range", "bytes " + start + "-" + end + "/" + totalLen);
                         headers.put("Content-Length", String.valueOf(rangeLen));
-                        return new WebResourceResponse(mime, null, 206, "Partial Content", headers, rangeStream);
+                        return new WebResourceResponse(mime, encoding, 206, "Partial Content", headers, rangeStream);
                     }
                 }
             }
 
             headers.put("Content-Length", String.valueOf(totalLen));
-            return new WebResourceResponse(mime, null, 200, "OK", headers, new FileInputStream(f));
+            return new WebResourceResponse(mime, encoding, 200, "OK", headers, new FileInputStream(f));
         } catch (Exception e) {
             Log.w(TAG, "buildLocalFileResponse failed: " + f.getAbsolutePath(), e);
             return null;
         }
     }
 
-    private static String guessLocalMime(String name) {
+    static String guessLocalMime(String name) {
         String lower = name.toLowerCase(Locale.US);
+        if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";
+        if (lower.endsWith(".css")) return "text/css";
+        if (lower.endsWith(".js") || lower.endsWith(".mjs")) return "application/javascript";
+        if (lower.endsWith(".xml")) return "application/xml";
         if (lower.endsWith(".mp4") || lower.endsWith(".m4v")) return "video/mp4";
         if (lower.endsWith(".mkv")) return "video/x-matroska";
         if (lower.endsWith(".webm")) return "video/webm";

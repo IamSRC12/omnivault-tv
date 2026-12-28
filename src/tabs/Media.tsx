@@ -37,6 +37,7 @@ import {
   getSpectrum,
   mediaAllow,
   music,
+  openAudioFullscreen,
   openItem,
   playMusic,
   playVideo,
@@ -759,28 +760,35 @@ export default function Media() {
 
 export function MusicBar() {
   const m = music.use();
-  const { tab } = ui.use();
   const n = get(m.queue[m.index]);
-  if (!m.visible || !n || tab === "Media") return null;
+  if (m.mode !== "mini" || !n) return null;
   return (
     <div
       className="glass pointer-events-auto absolute bottom-[0.45rem] left-[4rem] z-20 flex items-center gap-2 rounded-full py-1 ps-1.5 pe-2"
       style={{ background: "color-mix(in srgb, var(--solid) 88%, transparent)" }}
     >
-      <Art name={n.name} size={30} />
-      <span className="max-w-44 truncate text-[0.88rem] font-semibold">{title(n)}</span>
+      <button
+        type="button"
+        onClick={openAudioFullscreen}
+        className="f-row flex items-center gap-2 rounded-full pe-1 text-start"
+        aria-label="Expand audio player"
+      >
+        <Art name={n.name} size={30} />
+        <span className="max-w-44 truncate text-[0.88rem] font-semibold">{title(n)}</span>
+      </button>
       <span className="mono text-[0.78rem] text-muted">{fmtTime(m.time)}</span>
+      <Btn sm onClick={openAudioFullscreen} aria-label="Open fullscreen player">
+        <Maximize2 size={13} />
+      </Btn>
       <Btn sm onClick={toggleMusic} aria-label="Play or pause">
         {m.playing ? <Pause size={13} /> : <Play size={13} />}
       </Btn>
       <Btn sm onClick={() => step(1)} aria-label="Next">
         <SkipForward size={13} />
       </Btn>
-      {!m.playing && (
-        <Btn sm onClick={stopMusic} aria-label="Dismiss player">
-          <X size={13} />
-        </Btn>
-      )}
+      <Btn sm onClick={stopMusic} aria-label="Close player">
+        <X size={13} />
+      </Btn>
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import { hash32 } from "@/lib/art";
-import { fileUri, isNativeRuntime, nativeUpdateMediaSession } from "@/lib/native";
+import { isNativeRuntime, localFileStreamUrl, nativeUpdateMediaSession } from "@/lib/native";
 import { createStore, load, save, toast, ui } from "@/lib/store";
 import { children, get, nodes } from "@/lib/vfs";
 import { kindOf } from "@/lib/util";
@@ -51,6 +51,7 @@ export const music = createStore({
   sleepAt: 0,
   rate: 1,
   visible: false,
+  mode: "closed" as "closed" | "full" | "mini",
   applyMs: 0,
   synthMode: false,
   shuffle: load<boolean>("ov.shuffle", false),
@@ -135,12 +136,29 @@ ui.subscribe(() => {
   }
 });
 
-/** Live 10-band FFT frequency data (64 bins from fftSize = 128). */
+/** Live 10-band FFT frequency data (64 bins from fftSize = 128), with smooth fallback wave when playing in direct/bypass mode. */
 export function getSpectrum(buf: Uint8Array) {
-  if (analyser && music.get().playing) {
-    analyser.getByteFrequencyData(buf as unknown as Uint8Array<ArrayBuffer>);
-  } else {
+  const s = music.get();
+  if (!s.playing) {
     buf.fill(0);
+    return;
+  }
+  if (analyser) {
+    analyser.getByteFrequencyData(buf as unknown as Uint8Array<ArrayBuffer>);
+    let energy = 0;
+    for (let i = 0; i < 40; i++) energy += buf[i];
+    if (energy > 24) return;
+  }
+  // Smooth beat-reactive energy wave synced to playback time (Direct/Bypass fallback)
+  const t = s.time || performance.now() / 1000;
+  const beat = Math.pow(Math.max(0, Math.sin(t * 2.1 * Math.PI)), 2);
+  for (let i = 0; i < buf.length; i++) {
+    const f = i / Math.max(1, buf.length - 1);
+    const low = Math.exp(-f * 3.8) * (0.48 + 0.45 * beat);
+    const mid = Math.sin(t * 3.7 + i * 0.45) * 0.16 + Math.cos(t * 1.9 - i * 0.28) * 0.12;
+    const hi = Math.sin(t * 7.3 + i * 1.1) * 0.08 * (1 - f * 0.4);
+    const v = Math.max(0.05, Math.min(0.98, low + mid + hi));
+    buf[i] = Math.round(v * 255);
   }
 }
 
@@ -345,10 +363,25 @@ export function toggleEqBypass() {
   toast(next ? "10-Band EQ enabled" : "Direct audio (EQ bypass)");
 }
 
-export function playMusic(queue: string[], index = 0) {
+export function openAudioFullscreen() {
+  if (music.get().queue.length) {
+    music.set({ mode: "full", visible: true });
+  }
+}
+
+export function minimizeAudio() {
+  if (music.get().queue.length) {
+    music.set({ mode: "mini", visible: true });
+  } else {
+    music.set({ mode: "closed", visible: false });
+  }
+}
+
+export function playMusic(queue: string[], index = 0, opts?: { mode?: "full" | "mini" }) {
   const id = queue[index];
   const n = id ? get(id) : undefined;
   if (!n) return;
+  const targetMode = opts?.mode ?? "full";
 
   const c = ensureCtx();
   if (suspendTimer !== null) {
@@ -368,10 +401,10 @@ export function playMusic(queue: string[], index = 0) {
   const startAt = isBook && saved && saved.p < saved.d - 2 ? saved.p : 0;
 
   if (n.blob || (n.realPath && isNativeRuntime())) {
-    // Play real user audio file with safe fallback if WebView AudioContext rejects stream
+    // Same-origin stream URL on native APK allows Web Audio EQ + AnalyserNode without file:// CORS muting
     if (!audio) {
       audio = new Audio();
-      if (!isNativeRuntime()) audio.crossOrigin = "anonymous";
+      audio.crossOrigin = "anonymous";
       audio.addEventListener("loadedmetadata", () => {
         if (audio && Number.isFinite(audio.duration)) {
           music.set({ duration: audio.duration });
@@ -411,8 +444,7 @@ export function playMusic(queue: string[], index = 0) {
         }
       });
     }
-    // On Fire TV WebView, local file:// audio cannot be routed through createMediaElementSource without CORS muting
-    if (!isNativeRuntime() && !mediaSrcBound && music.get().eqEnabled && c && bus) {
+    if (!mediaSrcBound && music.get().eqEnabled && c && bus) {
       try {
         const src = c.createMediaElementSource(audio);
         src.connect(bus);
@@ -424,14 +456,14 @@ export function playMusic(queue: string[], index = 0) {
     }
     let url = urls.get(id);
     if (!url) {
-      url = n.blob ? URL.createObjectURL(n.blob) : fileUri(n.realPath!);
+      url = n.blob ? URL.createObjectURL(n.blob) : localFileStreamUrl(n.realPath!);
       urls.set(id, url);
     }
     audio.src = url;
     audio.volume = Math.max(0, Math.min(1, ui.get().volume / 100));
     audio.playbackRate = music.get().rate;
     audio.currentTime = startAt;
-    music.set({ queue, index, visible: true, playing: true, time: startAt, duration: 180, synthMode: false });
+    music.set({ queue, index, visible: true, mode: targetMode, playing: true, time: startAt, duration: 180, synthMode: false });
     audio.play().catch(() => {
       music.set({ playing: false });
       toast(`Could not play ${n.name}`);
@@ -439,7 +471,7 @@ export function playMusic(queue: string[], index = 0) {
   } else {
     // Continuous multi-voice Web Audio ambient synth fallback for VFS demo tracks
     const dur = isBook ? 420 : 185 + (hash32(n.name) % 90);
-    music.set({ queue, index, visible: true, playing: true, time: startAt, duration: dur, synthMode: true });
+    music.set({ queue, index, visible: true, mode: targetMode, playing: true, time: startAt, duration: dur, synthMode: true });
     startProc(n.name, isBook);
   }
   syncNativeSession();
@@ -514,19 +546,20 @@ export function seekMusic(t: number) {
 export function step(d: number) {
   const s = music.get();
   if (!s.queue.length) return;
+  const keepMode = s.mode === "mini" ? "mini" : "full";
   if (s.shuffle && s.queue.length > 1) {
     let next = Math.floor(Math.random() * s.queue.length);
     if (next === s.index) next = (next + 1) % s.queue.length;
-    playMusic(s.queue, next);
+    playMusic(s.queue, next, { mode: keepMode });
     return;
   }
-  playMusic(s.queue, (s.index + d + s.queue.length) % s.queue.length);
+  playMusic(s.queue, (s.index + d + s.queue.length) % s.queue.length, { mode: keepMode });
 }
 
 export function stopMusic() {
   stopProc();
   audio?.pause();
-  music.set({ visible: false, playing: false });
+  music.set({ visible: false, mode: "closed", playing: false });
   cutBusAndSuspend();
 }
 

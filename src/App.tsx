@@ -45,6 +45,7 @@ import Apps, { installApk, InstallerHost } from "@/tabs/Apps";
 const AnalyzerScreen = lazy(() => import("@/components/Analyzer").then((m) => ({ default: m.AnalyzerScreen })));
 const Viewer = lazy(() => import("@/files/viewers").then((m) => ({ default: m.Viewer })));
 const VideoPlayer = lazy(() => import("@/media/VideoPlayer").then((m) => ({ default: m.VideoPlayer })));
+const AudioPlayer = lazy(() => import("@/media/AudioPlayer").then((m) => ({ default: m.AudioPlayer })));
 const Transfer = lazy(() => import("@/tabs/Transfer"));
 const Downloader = lazy(() => import("@/tabs/Downloader"));
 const Settings = lazy(() => import("@/tabs/Settings"));
@@ -503,6 +504,7 @@ export default function App() {
           <AnalyzerScreen />
           <Viewer />
           <VideoPlayer />
+          <AudioPlayer />
         </Suspense>
         <InstallerHost />
         <Toasts />
