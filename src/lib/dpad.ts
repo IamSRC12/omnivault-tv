@@ -136,11 +136,13 @@ export function move(dir: "up" | "down" | "left" | "right") {
 
   // Single-pass geometry measurement (skip getComputedStyle() and second getBoundingClientRect() call)
   const inOverlay = overlayOpen();
+  const horizontal = dir === "left" || dir === "right";
   const candidates: { el: HTMLElement; rect: DOMRect }[] = [];
   for (const el of scope.querySelectorAll<HTMLElement>(SEL)) {
     if (el === cur || el.offsetParent === null) continue;
     if (el.closest("[data-nofocus],[inert],[hidden]")) continue;
-    if (!inOverlay && dir === "up" && !cur.dataset.nav && el.dataset.nav) continue;
+    // Never let ArrowUp or horizontal ArrowLeft/ArrowRight inside tab content accidentally jump into the top nav bar
+    if (!inOverlay && !cur.dataset.nav && el.dataset.nav && (dir === "up" || horizontal)) continue;
     const rect = el.getBoundingClientRect();
     if (rect.width < 2 || rect.height < 2) continue;
     candidates.push({ el, rect });
@@ -148,7 +150,6 @@ export function move(dir: "up" | "down" | "left" | "right") {
 
   // Inside tab content: ArrowUp from top row cleanly returns to the currently active tab pill
   const a = cur.getBoundingClientRect();
-  const horizontal = dir === "left" || dir === "right";
   const sign = dir === "right" || dir === "down" ? 1 : -1;
   let best: HTMLElement | null = null;
   let bestScore = Infinity;
@@ -164,7 +165,8 @@ export function move(dir: "up" | "down" | "left" | "right") {
     const [a1, a2, b1, b2] = horizontal ? [a.top, a.bottom, b.top, b.bottom] : [a.left, a.right, b.left, b.right];
     const orthoGap = Math.max(0, Math.max(a1, b1) - Math.min(a2, b2));
     const centerOff = Math.abs((a1 + a2) / 2 - (b1 + b2) / 2);
-    const score = Math.max(0, gap) + orthoGap * (horizontal ? 6 : 2.5) + centerOff * 0.12;
+    // Strongly favor same-row neighbors horizontally so flex-1 spacers jump straight across to right-side buttons
+    const score = Math.max(0, gap) + orthoGap * (horizontal ? 24 : 3) + centerOff * 0.25;
     if (score < bestScore) {
       bestScore = score;
       best = el;

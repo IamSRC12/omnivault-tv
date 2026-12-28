@@ -3,7 +3,7 @@ import * as pdfjs from "pdfjs-dist/legacy/build/pdf.mjs";
 import PdfWorker from "pdfjs-dist/legacy/build/pdf.worker.min.mjs?worker&inline";
 import initSqlJs, { type Database } from "sql.js";
 import wasmUrl from "sql.js/dist/sql-wasm-browser.wasm?url";
-import { ChevronLeft, ChevronRight, Code2, ExternalLink, FlipHorizontal2, FlipVertical2, Pause, Play, Redo2, RefreshCw, RotateCw, Save, Undo2, ZoomIn, ZoomOut, FileWarning, Folder } from "lucide-react";
+import { ArrowUpToLine, ChevronLeft, ChevronRight, Code2, ExternalLink, FlipHorizontal2, FlipVertical2, MousePointerClick, Pause, Play, Redo2, RefreshCw, RotateCw, Save, Undo2, ZoomIn, ZoomOut, FileWarning, Folder } from "lucide-react";
 import { Btn, Ltr, Screen, Seg } from "@/components/ui";
 import { focusFirst, useRemote } from "@/lib/dpad";
 import { isNativeRuntime, localFileStreamUrl, nativeOpenWith, nativeShareFile } from "@/lib/native";
@@ -184,11 +184,18 @@ function TextView({ n }: { n: VNode }) {
 }
 
 /* ---------- Dedicated Fullscreen HTML Viewer ---------- */
+const HTML_INTERACTIVE_SEL =
+  'button:not([disabled]), a[href], input:not([type="hidden"]):not([disabled]), select:not([disabled]), textarea:not([disabled]), summary, [role="button"], [onclick]';
+
 function HtmlView({ n }: { n: VNode }) {
   const [val, setVal] = useState("");
   const [showSource, setShowSource] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [reloadKey, setReloadKey] = useState(0);
+  const [btnMode, setBtnMode] = useState(false);
+  const [btnIdx, setBtnIdx] = useState(0);
+  const [btnCount, setBtnCount] = useState(0);
+  const [scrollPct, setScrollPct] = useState(0);
   const wrap = useRef<HTMLDivElement>(null);
   const toolbar = useRef<HTMLDivElement>(null);
   const frameRef = useRef<HTMLIFrameElement>(null);
@@ -210,38 +217,184 @@ function HtmlView({ n }: { n: VNode }) {
     };
   }, [n.id, nativeUrl, showSource, reloadKey]);
 
-  const scrollFrameOrWrap = (dy: number): boolean => {
-    const fr = frameRef.current;
+  const getIframeDoc = (): Document | null => {
     try {
+      return frameRef.current?.contentDocument ?? null;
+    } catch {
+      return null;
+    }
+  };
+
+  const getInteractiveEls = (): HTMLElement[] => {
+    const doc = getIframeDoc();
+    if (!doc) return [];
+    return Array.from(doc.querySelectorAll<HTMLElement>(HTML_INTERACTIVE_SEL)).filter((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 2 && r.height > 2 && getComputedStyle(el).visibility !== "hidden" && getComputedStyle(el).display !== "none";
+    });
+  };
+
+  const clearIframeHighlight = () => {
+    const doc = getIframeDoc();
+    if (!doc) return;
+    doc.querySelectorAll<HTMLElement>("[data-ov-hl]").forEach((el) => {
+      el.style.outline = el.dataset.ovPrevOutline ?? "";
+      el.style.outlineOffset = el.dataset.ovPrevOffset ?? "";
+      delete el.dataset.ovHl;
+      delete el.dataset.ovPrevOutline;
+      delete el.dataset.ovPrevOffset;
+    });
+  };
+
+  const highlightIframeBtn = (idx: number) => {
+    clearIframeHighlight();
+    const els = getInteractiveEls();
+    setBtnCount(els.length);
+    if (!els.length) return;
+    const clamped = Math.max(0, Math.min(els.length - 1, idx));
+    const el = els[clamped];
+    el.dataset.ovHl = "1";
+    el.dataset.ovPrevOutline = el.style.outline;
+    el.dataset.ovPrevOffset = el.style.outlineOffset;
+    el.style.outline = "3px solid #E5A952";
+    el.style.outlineOffset = "2px";
+    el.scrollIntoView({ block: "nearest", inline: "nearest", behavior: "smooth" });
+    setBtnIdx(clamped);
+  };
+
+  const exitBtnMode = () => {
+    clearIframeHighlight();
+    setBtnMode(false);
+  };
+
+  const enterBtnMode = () => {
+    const els = getInteractiveEls();
+    setBtnCount(els.length);
+    if (!els.length) {
+      if (nativeUrl && window.OmniVaultNative?.openBrowser) {
+        toast("No buttons detected — opening TV Browser cursor");
+        window.OmniVaultNative.openBrowser(nativeUrl);
+      } else {
+        toast("No clickable buttons found on this page");
+      }
+      return;
+    }
+    setBtnMode(true);
+    setTimeout(() => highlightIframeBtn(0), 20);
+  };
+
+  const focusToolbar = () => {
+    const btn = toolbar.current?.querySelector<HTMLElement>("button:not([disabled])");
+    btn?.focus({ preventScroll: true });
+  };
+
+  const syncScrollPct = () => {
+    try {
+      const fr = frameRef.current;
+      const doc = fr?.contentDocument;
+      const win = fr?.contentWindow;
+      if (doc && win) {
+        const maxY = Math.max(0, doc.documentElement.scrollHeight - win.innerHeight);
+        setScrollPct(maxY > 0 ? Math.min(100, Math.round((win.scrollY / maxY) * 100)) : 0);
+        return;
+      }
+    } catch {
+      /* cross-origin fallback */
+    }
+    const el = wrap.current;
+    if (el) {
+      const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
+      setScrollPct(maxY > 0 ? Math.min(100, Math.round((el.scrollTop / maxY) * 100)) : 0);
+    }
+  };
+
+  const scrollToTop = () => {
+    try {
+      const win = frameRef.current?.contentWindow;
+      if (win) {
+        win.scrollTo({ top: 0, behavior: "smooth" });
+        setTimeout(syncScrollPct, 220);
+      }
+    } catch {
+      /* ignore */
+    }
+    if (wrap.current) wrap.current.scrollTo({ top: 0, behavior: "smooth" });
+    setScrollPct(0);
+  };
+
+  const scrollFrameOrWrap = (dy: number, smooth = true): boolean => {
+    try {
+      const fr = frameRef.current;
       const doc = fr?.contentDocument;
       const win = fr?.contentWindow;
       if (doc && win) {
         const curY = win.scrollY;
         const maxY = Math.max(0, doc.documentElement.scrollHeight - win.innerHeight);
         if (dy < 0 && curY > 4) {
-          win.scrollBy({ top: dy, behavior: "auto" });
+          win.scrollBy({ top: dy, behavior: smooth ? "smooth" : "auto" });
+          setScrollPct(maxY > 0 ? Math.max(0, Math.round(((curY + dy) / maxY) * 100)) : 0);
           return true;
         }
         if (dy > 0 && curY < maxY - 4) {
-          win.scrollBy({ top: dy, behavior: "auto" });
+          win.scrollBy({ top: dy, behavior: smooth ? "smooth" : "auto" });
+          setScrollPct(maxY > 0 ? Math.min(100, Math.round(((curY + dy) / maxY) * 100)) : 100);
           return true;
         }
+        if (maxY > 4) return false;
       }
     } catch {
       /* cross-origin sandbox fallback */
     }
     const el = wrap.current;
     if (el) {
+      const maxY = Math.max(0, el.scrollHeight - el.clientHeight);
       if (dy < 0 && el.scrollTop > 4) {
-        el.scrollTop += dy;
+        el.scrollBy({ top: dy, behavior: smooth ? "smooth" : "auto" });
+        setScrollPct(maxY > 0 ? Math.max(0, Math.round(((el.scrollTop + dy) / maxY) * 100)) : 0);
         return true;
       }
-      if (dy > 0 && el.scrollTop + el.clientHeight < el.scrollHeight - 4) {
-        el.scrollTop += dy;
+      if (dy > 0 && el.scrollTop < maxY - 4) {
+        el.scrollBy({ top: dy, behavior: smooth ? "smooth" : "auto" });
+        setScrollPct(maxY > 0 ? Math.min(100, Math.round(((el.scrollTop + dy) / maxY) * 100)) : 100);
         return true;
       }
     }
     return false;
+  };
+
+  // Menu key jumps straight to HtmlView toolbar from ANY scroll position
+  useRemote("menu", () => {
+    exitBtnMode();
+    focusToolbar();
+  }, !showSource);
+
+  // Back exits Button Selection mode before closing the viewer
+  useRemote("back", () => {
+    exitBtnMode();
+    wrap.current?.focus({ preventScroll: true });
+  }, btnMode && !showSource);
+
+  // Rewind / FF keys scroll full pages smoothly
+  useRemote("rew", () => {
+    scrollFrameOrWrap(-Math.round((wrap.current?.clientHeight ?? 520) * 0.78), true);
+  }, !showSource);
+  useRemote("ff", () => {
+    scrollFrameOrWrap(Math.round((wrap.current?.clientHeight ?? 520) * 0.78), true);
+  }, !showSource);
+
+  useEffect(() => () => clearIframeHighlight(), [n.id, reloadKey, showSource]);
+
+  const onFrameLoad = () => {
+    setBtnCount(getInteractiveEls().length);
+    syncScrollPct();
+    try {
+      const win = frameRef.current?.contentWindow;
+      if (win) {
+        win.addEventListener("scroll", syncScrollPct, { passive: true });
+      }
+    } catch {
+      /* cross-origin sandbox */
+    }
   };
 
   if (showSource) {
@@ -271,6 +424,7 @@ function HtmlView({ n }: { n: VNode }) {
             e.stopPropagation();
             wrap.current?.focus({ preventScroll: true });
           }
+          // ArrowUp lets dpad.ts move cleanly up to the Viewer top bar (Open With… / Share / Hex / Back)
         }}
       >
         <Btn sm onClick={() => setZoom((z) => Math.max(0.5, +(z - 0.15).toFixed(2)))} aria-label="Zoom out">
@@ -282,17 +436,39 @@ function HtmlView({ n }: { n: VNode }) {
         <Btn sm onClick={() => setZoom((z) => Math.min(2.5, +(z + 0.15).toFixed(2)))} aria-label="Zoom in">
           <ZoomIn size={14} />
         </Btn>
+        <Btn
+          sm
+          on={btnMode}
+          kind={btnMode ? "solid" : undefined}
+          onClick={() => {
+            if (btnMode) {
+              exitBtnMode();
+              wrap.current?.focus({ preventScroll: true });
+            } else {
+              enterBtnMode();
+              wrap.current?.focus({ preventScroll: true });
+            }
+          }}
+        >
+          <MousePointerClick size={14} /> {btnMode ? `Buttons (${btnIdx + 1}/${btnCount})` : `Buttons${btnCount ? ` (${btnCount})` : ""}`}
+        </Btn>
+        <Btn sm onClick={scrollToTop} aria-label="Scroll to top">
+          <ArrowUpToLine size={14} /> Top
+        </Btn>
+        <span className="mono rounded-full bg-fill/70 px-2 py-0.5 text-[0.76rem] text-ink2">{scrollPct}%</span>
         <Btn sm onClick={() => setReloadKey((k) => k + 1)} aria-label="Reload page">
           <RefreshCw size={14} /> Reload
         </Btn>
         {nativeUrl && window.OmniVaultNative?.openBrowser && (
           <Btn sm kind="primary" onClick={() => window.OmniVaultNative?.openBrowser(nativeUrl)}>
-            <ExternalLink size={14} /> Open in TV Browser
+            <ExternalLink size={14} /> TV Browser
           </Btn>
         )}
-        <span className="ms-2 text-[0.78rem] text-muted">▲ Toolbar · ▼/▲ Scroll · Back to close</span>
         <span className="flex-1" />
-        <Btn sm onClick={() => setShowSource(true)}>
+        <span className="text-[0.74rem] text-muted">
+          {btnMode ? "◀/▶ Next button · OK Click · Back Exit" : "OK = Click buttons · ◀/Menu = Toolbar"}
+        </span>
+        <Btn sm onClick={() => { exitBtnMode(); setShowSource(true); }}>
           <Code2 size={14} /> View Source
         </Btn>
       </div>
@@ -301,25 +477,67 @@ function HtmlView({ n }: { n: VNode }) {
         ref={wrap}
         data-focus
         data-autofocus
+        data-native-enter="true"
         tabIndex={0}
         onKeyDown={(e) => {
-          if (e.key === "ArrowDown") {
-            if (scrollFrameOrWrap(140)) {
-              e.preventDefault();
-              e.stopPropagation();
-            }
-          } else if (e.key === "ArrowUp") {
-            if (scrollFrameOrWrap(-140)) {
-              e.preventDefault();
-              e.stopPropagation();
+          if (e.key === "Enter") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!btnMode) {
+              enterBtnMode();
             } else {
-              const firstBtn = toolbar.current?.querySelector<HTMLElement>("button:not([disabled])");
-              if (firstBtn) {
-                e.preventDefault();
-                e.stopPropagation();
-                firstBtn.focus({ preventScroll: true });
+              const els = getInteractiveEls();
+              const target = els[btnIdx];
+              if (target) {
+                target.click();
+                target.focus?.();
+                setTimeout(() => {
+                  const updated = getInteractiveEls();
+                  setBtnCount(updated.length);
+                  if (updated.length) highlightIframeBtn(Math.min(btnIdx, updated.length - 1));
+                }, 80);
               }
             }
+            return;
+          }
+          if (btnMode) {
+            if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+              e.preventDefault();
+              e.stopPropagation();
+              highlightIframeBtn(btnIdx + 1);
+            } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+              e.preventDefault();
+              e.stopPropagation();
+              if (btnIdx <= 0 && e.key === "ArrowUp") {
+                exitBtnMode();
+                focusToolbar();
+              } else {
+                highlightIframeBtn(btnIdx - 1);
+              }
+            }
+            return;
+          }
+          // Scroll mode
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            e.stopPropagation();
+            scrollFrameOrWrap(e.repeat ? 340 : 220, !e.repeat);
+          } else if (e.key === "ArrowUp") {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!scrollFrameOrWrap(e.repeat ? -340 : -220, !e.repeat)) {
+              focusToolbar();
+            }
+          } else if (e.key === "ArrowLeft") {
+            // Instant escape to toolbar from ANY scroll position
+            e.preventDefault();
+            e.stopPropagation();
+            focusToolbar();
+          } else if (e.key === "ArrowRight") {
+            // Page down shortcut or enter button selection
+            e.preventDefault();
+            e.stopPropagation();
+            scrollFrameOrWrap(Math.round((wrap.current?.clientHeight ?? 520) * 0.72), true);
           }
         }}
         className="card min-h-0 flex-1 overflow-auto rounded-2xl border-2 border-transparent bg-white focus:!border-ring"
@@ -343,6 +561,7 @@ function HtmlView({ n }: { n: VNode }) {
               ref={frameRef}
               title={n.name}
               src={nativeUrl}
+              onLoad={onFrameLoad}
               className="block h-full w-full border-0 bg-white"
             />
           ) : (
@@ -352,6 +571,7 @@ function HtmlView({ n }: { n: VNode }) {
               title={n.name}
               sandbox="allow-scripts allow-forms allow-popups"
               srcDoc={val}
+              onLoad={onFrameLoad}
               className="block h-full w-full border-0 bg-white"
             />
           )}
