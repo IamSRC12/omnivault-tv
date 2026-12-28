@@ -667,6 +667,22 @@ export default function Files() {
     files.set({ ratio: next });
     toast(`Split ratio: ${next}% / ${100 - next}%`);
   };
+
+  useEffect(() => {
+    const onFsChanged = () => {
+      const st = files.get();
+      const visiblePanes = st.dual ? [0, 1] : [0];
+      const seen = new Set<string>();
+      for (const p of visiblePanes) {
+        const d = st.panes[p].tabs[st.panes[p].active];
+        if (!d || seen.has(d)) continue;
+        seen.add(d);
+        if (vfs.get(d)?.realPath) void vfs.loadNativeDirAsync(d);
+      }
+    };
+    window.addEventListener("omnivault-fs-changed", onFsChanged);
+    return () => window.removeEventListener("omnivault-fs-changed", onFsChanged);
+  }, []);
   const menuTargets = dlg?.t === "menu" && dlg.ids.length ? dlg.ids : targets;
   const m0 = menuTargets[0] ? vfs.get(menuTargets[0]) : null;
   return (

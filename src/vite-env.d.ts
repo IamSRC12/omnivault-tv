@@ -16,6 +16,7 @@ interface Window {
   __OMNIVAULT_NATIVE__?: boolean;
   __onNativeUpload?: (name: string, size: number, path?: string) => void;
   __onFtpEvent?: (message: string) => void;
+  __onNativeFsChanged?: (action: string, path: string) => void;
   __onNativeOAuth?: (provider: string, accountId: string, accessToken: string, code?: string) => void;
   __onNativeCloudClientId?: (provider: string, clientId: string, clientSecret?: string, label?: string, clientType?: string) => void;
   __onNativeDownload?: (name: string, size: number, url: string) => void;

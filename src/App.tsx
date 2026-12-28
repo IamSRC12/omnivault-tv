@@ -369,10 +369,26 @@ export default function App() {
       toast(`${acct.label} added! Click Sign in to connect.`);
       window.dispatchEvent(new CustomEvent("omnivault-clientid-received", { detail: { provider, account: acct } }));
     };
+    let fsTimer: number | null = null;
+    window.__onNativeFsChanged = (action: string, path: string) => {
+      if (fsTimer !== null) window.clearTimeout(fsTimer);
+      fsTimer = window.setTimeout(() => {
+        fsTimer = null;
+        try {
+          refreshNativeStorage();
+          void Promise.all([loadNativeDirAsync("internal"), loadNativeDirAsync("downloads")]);
+          window.dispatchEvent(new CustomEvent("omnivault-fs-changed", { detail: { action, path } }));
+        } catch {
+          /* ignore */
+        }
+      }, 250);
+    };
     return () => {
+      if (fsTimer !== null) window.clearTimeout(fsTimer);
       window.removeEventListener("message", onMessage);
       delete window.__onNativeOAuth;
       delete window.__onNativeCloudClientId;
+      delete window.__onNativeFsChanged;
     };
   }, []);
 

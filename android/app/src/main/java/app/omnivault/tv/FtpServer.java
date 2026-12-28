@@ -39,6 +39,7 @@ public class FtpServer {
     public interface Callback {
         void onFileUploaded(String filename, long size, String absolutePath);
         void onFtpEvent(String message);
+        void onFsChanged(String action, String absolutePath);
     }
 
     private final Callback callback;
@@ -375,6 +376,13 @@ public class FtpServer {
                     reply(227, "Entering Passive Mode (" + octets[0] + "," + octets[1] + "," + octets[2] + "," + octets[3] + "," + (dp / 256) + "," + (dp % 256) + ")");
                     return true;
                 }
+                case "EPSV": {
+                    closePasv();
+                    pasvSocket = new ServerSocket(0, 4, new InetSocketAddress("0.0.0.0", 0).getAddress());
+                    int dp = pasvSocket.getLocalPort();
+                    reply(229, "Entering Extended Passive Mode (|||" + dp + "|)");
+                    return true;
+                }
                 case "LIST":
                 case "NLST":
                 case "MLSD":
@@ -407,16 +415,28 @@ public class FtpServer {
                 case "MKD":
                 case "XMKD": {
                     File f = resolveSafe(cwd, arg);
-                    if (f != null && (f.exists() || f.mkdirs())) reply(257, "\"" + toVirtualPath(f) + "\" created");
-                    else reply(550, "Could not create directory");
+                    if (f != null && (f.exists() || f.mkdirs())) {
+                        emit("FTP mkdir " + f.getName());
+                        if (callback != null) callback.onFsChanged("mkdir", f.getAbsolutePath());
+                        reply(257, "\"" + toVirtualPath(f) + "\" created");
+                    } else reply(550, "Could not create directory");
                     return true;
                 }
                 case "RMD":
                 case "XRMD":
                 case "DELE": {
                     File f = resolveSafe(cwd, arg);
-                    if (f != null && f.exists() && deleteRecursive(f)) reply(250, "Deleted");
-                    else reply(550, "Delete failed");
+                    if (f != null && f.exists()) {
+                        String path = f.getAbsolutePath();
+                        String name = f.getName();
+                        if (deleteRecursive(f)) {
+                            emit("FTP deleted " + name);
+                            if (callback != null) callback.onFsChanged("delete", path);
+                            reply(250, "Deleted");
+                        } else {
+                            reply(550, "Delete failed");
+                        }
+                    } else reply(550, "Delete failed");
                     return true;
                 }
                 case "RNFR": {
@@ -432,7 +452,19 @@ public class FtpServer {
                 }
                 case "RNTO": {
                     File dst = resolveSafe(cwd, arg);
-                    if (renameFrom != null && dst != null && renameFrom.renameTo(dst)) {
+                    boolean ok = false;
+                    if (renameFrom != null && dst != null) {
+                        File parent = dst.getParentFile();
+                        if (parent != null && !parent.exists()) parent.mkdirs();
+                        // On Android, File.renameTo fails when overwriting an existing file
+                        if (dst.exists() && dst.isFile() && !renameFrom.getAbsolutePath().equals(dst.getAbsolutePath())) {
+                            dst.delete();
+                        }
+                        ok = renameFrom.renameTo(dst);
+                    }
+                    if (ok && dst != null) {
+                        emit("FTP moved/renamed to " + dst.getName());
+                        if (callback != null) callback.onFsChanged("rename", dst.getAbsolutePath());
                         renameFrom = null;
                         reply(250, "Renamed");
                     } else {
@@ -539,6 +571,7 @@ public class FtpServer {
                 fos.flush();
                 if (callback != null) {
                     callback.onFileUploaded(f.getName(), written, f.getAbsolutePath());
+                    callback.onFsChanged("upload", f.getAbsolutePath());
                 }
                 emit("FTP received " + f.getName());
                 reply(226, "Transfer complete");

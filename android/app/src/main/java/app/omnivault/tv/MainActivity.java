@@ -902,6 +902,7 @@ public class MainActivity extends Activity {
                 ftpServer = new FtpServer(new FtpServer.Callback() {
                     @Override
                     public void onFileUploaded(String filename, long size, String absolutePath) {
+                        scanMediaFile(absolutePath);
                         notifyNativeUpload(filename, size, absolutePath);
                         runOnUiThread(() -> Toast.makeText(MainActivity.this, "FTP received " + filename, Toast.LENGTH_SHORT).show());
                     }
@@ -912,6 +913,23 @@ public class MainActivity extends Activity {
                             if (webView != null) {
                                 webView.evaluateJavascript(
                                         "window.__onFtpEvent && window.__onFtpEvent(" + JSONObject.quote(message) + ");",
+                                        null
+                                );
+                            }
+                        });
+                    }
+
+                    @Override
+                    public void onFsChanged(String action, String absolutePath) {
+                        if ("upload".equals(action) || "rename".equals(action)) {
+                            scanMediaFile(absolutePath);
+                        }
+                        runOnUiThread(() -> {
+                            if (webView != null) {
+                                webView.evaluateJavascript(
+                                        "window.__onNativeFsChanged && window.__onNativeFsChanged("
+                                                + JSONObject.quote(action != null ? action : "change") + ","
+                                                + JSONObject.quote(absolutePath != null ? absolutePath : "") + ");",
                                         null
                                 );
                             }

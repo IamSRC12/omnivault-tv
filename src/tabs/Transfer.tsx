@@ -1299,11 +1299,33 @@ function FtpServerPanel() {
   };
 
   const copyUrl = () => {
-    void navigator.clipboard?.writeText(displayUrl).then(() => {
+    const done = () => {
       setCopied(true);
+      toast(`Copied ${displayUrl}`);
       setTimeout(() => setCopied(false), 1800);
-    });
+    };
+    if (navigator.clipboard?.writeText) {
+      void navigator.clipboard.writeText(displayUrl).then(done).catch(() => fallbackCopy(displayUrl, done));
+    } else {
+      fallbackCopy(displayUrl, done);
+    }
   };
+
+  function fallbackCopy(text: string, onOk: () => void) {
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      document.body.removeChild(ta);
+      onOk();
+    } catch {
+      toast("Copy failed — type the URL shown on screen");
+    }
+  }
 
   return (
     <div className="grid min-h-0 flex-1 grid-cols-[1fr_1.1fr] gap-5">
