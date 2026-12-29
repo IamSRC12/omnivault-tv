@@ -13,6 +13,8 @@ dist/
 # Archives, dumps & local scratch
 *.zip
 code.txt
+CODE.TXT
+AGENT.md
 github-avatar.jpg
 
 # Android build artifacts & signing keys
