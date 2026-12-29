@@ -12,9 +12,10 @@
   <img src="https://img.shields.io/badge/Offline--First-100%25-E5A952?style=flat-square" alt="Offline-First" />
   <img src="https://img.shields.io/badge/License-MIT-FFFFFF?style=flat-square" alt="MIT License" />
   <a href="https://github.com/IamSRC12/omnivault-tv/actions/workflows/ci.yml"><img src="https://github.com/IamSRC12/omnivault-tv/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/IamSRC12/omnivault-tv/releases/latest"><img src="https://img.shields.io/github/v/release/IamSRC12/omnivault-tv?style=flat-square" alt="Latest Release" /></a>
 </p>
 
-[Screenshots](#screenshots) · [Quick Start](#quick-start) · [Download Release](https://github.com/IamSRC12/omnivault-tv/releases/latest) · [Architecture](#architecture) · [Remote Controls](#laptop-as-tv-remote) · [Engines](#real-client-side-engines)
+[Screenshots](#screenshots) · [Quick Start](#quick-start) · [Download Release](https://github.com/IamSRC12/omnivault-tv/releases/latest) · [Changelog](CHANGELOG.md) · [Architecture](#architecture) · [Remote Controls](#laptop-as-tv-remote) · [Engines](#real-client-side-engines)
 
 </div>
 

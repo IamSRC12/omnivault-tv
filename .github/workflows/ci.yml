@@ -29,6 +29,9 @@ jobs:
       - name: Type check
         run: npx tsc --noEmit
 
+      - name: Run unit tests (Vitest)
+        run: npm test
+
       - name: Build single-file web bundle
         run: npm run build
         env:
