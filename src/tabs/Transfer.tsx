@@ -3,6 +3,7 @@ import { Check, Cloud, Copy, ExternalLink, FolderOpen, Globe, LogOut, Network, P
 import { Btn, Ltr, Modal, QR, Seg, Toggle } from "@/components/ui";
 import { createStore, go, toast, ui } from "@/lib/store";
 import { getPermissions, nativeInstallApk, promptNativeText, requestNativePermissions } from "@/lib/native";
+import { getEffectiveLanPin, lanPairing, regenerateLanPin } from "@/lib/sendToTv";
 import { openItem } from "@/media/engine";
 import { installApk } from "@/tabs/Apps";
 import { add, ensureCloudMount, findOrCreateNativeNode, get as getNode, ingestFiles, loadNativeDirAsync, removeCloudMount, uniqueName, vfsStore } from "@/lib/vfs";
@@ -47,12 +48,9 @@ const getLanIp = (): string => {
 const xfer = createStore({
   server: false,
   serverUrl: "",
-  pin: "4821",
   idle: 300,
   autoStop: 300,
 });
-
-const genPin = () => String(1000 + Math.floor(Math.random() * 9000));
 
 let xferTimer: number | null = null;
 function ensureXferTimer() {
@@ -91,6 +89,7 @@ interface ReceivedItem {
 
 function WebConnect() {
   const s = xfer.use();
+  const lp = lanPairing.use();
   const [up, setUp] = useState<ReceivedItem[]>([]);
   const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
@@ -99,6 +98,7 @@ function WebConnect() {
   const previewUrl = "http://127.0.0.1:4173";
   const realUrl = s.serverUrl || `http://${getLanIp()}:8088`;
   const url = hasRealServer ? realUrl : previewUrl;
+  const effectivePin = lp.pinEnabled ? lp.pin : "";
 
   useEffect(() => {
     window.__onNativeUpload = (name: string, size: number, path?: string) => {
@@ -115,8 +115,16 @@ function WebConnect() {
       xfer.set({ idle: xfer.get().autoStop });
       toast(`Received ${name} in Download`);
     };
+    const onSendToTv = (ev: Event) => {
+      const d = (ev as CustomEvent<{ id?: string; url?: string; resolvedType?: string; title?: string; fileId?: string }>).detail;
+      if (!d?.title) return;
+      setUp((u) => [{ id: d.fileId || d.id || `stv-${Date.now()}`, name: `${d.title} (${d.resolvedType || "link"})`, size: 0, source: "extension" }, ...u]);
+      xfer.set({ idle: xfer.get().autoStop });
+    };
+    window.addEventListener("omnivault-send-to-tv", onSendToTv);
     return () => {
       delete window.__onNativeUpload;
+      window.removeEventListener("omnivault-send-to-tv", onSendToTv);
     };
   }, []);
 
@@ -148,12 +156,12 @@ function WebConnect() {
   };
 
   const toggleServer = (on: boolean) => {
-    const newPin = genPin();
+    const activePin = getEffectiveLanPin();
     if (on) {
       let startedUrl = "";
       if (nativeBridge?.startWebConnect) {
         try {
-          const ret = nativeBridge.startWebConnect(newPin, 8088, s.autoStop);
+          const ret = nativeBridge.startWebConnect(activePin, 8088, s.autoStop);
           startedUrl = ret && /^https?:\/\//i.test(ret) ? ret : `http://${getLanIp()}:8088`;
           toast(`Web Connect live at ${startedUrl}`);
         } catch (e) {
@@ -161,7 +169,7 @@ function WebConnect() {
           return;
         }
       }
-      xfer.set({ server: true, serverUrl: startedUrl, idle: s.autoStop, pin: newPin });
+      xfer.set({ server: true, serverUrl: startedUrl, idle: s.autoStop });
       setUp([]);
     } else {
       nativeBridge?.stopWebConnect?.();
@@ -170,16 +178,11 @@ function WebConnect() {
   };
 
   const regeneratePin = () => {
-    const p = genPin();
-    if (hasRealServer && s.server && nativeBridge?.startWebConnect) {
-      try {
-        const ret = nativeBridge.startWebConnect(p, 8088, s.autoStop);
-        if (ret && /^https?:\/\//i.test(ret)) xfer.set({ serverUrl: ret });
-      } catch {
-        /* ignore */
-      }
+    const p = regenerateLanPin();
+    if (hasRealServer && s.server && nativeBridge?.setWebConnectPin) {
+      nativeBridge.setWebConnectPin(lanPairing.get().pinEnabled ? p : "");
     }
-    xfer.set({ pin: p, idle: s.autoStop });
+    xfer.set({ idle: s.autoStop });
     toast(`New Web Connect PIN: ${p}`);
   };
 
@@ -204,7 +207,7 @@ function WebConnect() {
         />
         {s.server ? (
           <div className="mt-4 flex flex-1 items-center gap-5">
-            <QR value={`${url}/?pin=${s.pin}`} size={138} />
+            <QR value={effectivePin ? `${url}/?pin=${effectivePin}` : url} size={138} />
             <div className="min-w-0 flex-1">
               {hasRealServer ? (
                 <>
@@ -224,14 +227,25 @@ function WebConnect() {
                   </div>
                 </>
               )}
-              <div className="mt-3 flex items-center gap-2 text-[0.86rem] text-muted">
-                <span>Session PIN</span>
-                <Btn sm onClick={regeneratePin}>
-                  <RefreshCw size={12} /> Regenerate PIN
-                </Btn>
+              <div className="mt-3 flex flex-wrap items-center gap-2 text-[0.86rem] text-muted">
+                <span>{lp.pinEnabled ? "LAN Pairing PIN" : "LAN Pairing PIN Disabled"}</span>
+                {lp.pinEnabled ? (
+                  <Btn sm onClick={regeneratePin}>
+                    <RefreshCw size={12} /> Regenerate PIN
+                  </Btn>
+                ) : (
+                  <Btn sm onClick={() => go("Settings", { view: "Security" })}>
+                    <ShieldCheck size={12} /> Enable in Settings
+                  </Btn>
+                )}
               </div>
-              <div className="mono text-[3rem] leading-none font-bold tracking-[0.18em] text-accent" dir="ltr">{s.pin}</div>
-              <div className="mono mt-2.5 text-[0.84rem] text-ink2">Idle auto-stop in {Math.floor(s.idle / 60)}:{String(s.idle % 60).padStart(2, "0")}</div>
+              <div className="mono text-[3rem] leading-none font-bold tracking-[0.18em] text-accent" dir="ltr">
+                {lp.pinEnabled ? lp.pin : "OPEN"}
+              </div>
+              <div className="mono mt-2 text-[0.74rem] text-muted" dir="ltr">
+                Send to TV API: GET /api/ping · POST /api/send-to-tv
+              </div>
+              <div className="mono mt-1.5 text-[0.84rem] text-ink2">Idle auto-stop in {Math.floor(s.idle / 60)}:{String(s.idle % 60).padStart(2, "0")}</div>
             </div>
           </div>
         ) : (
@@ -1521,6 +1535,7 @@ function FtpServerPanel() {
 
 export default function Transfer() {
   const s = xfer.use();
+  const lp = lanPairing.use();
   const ftp = ftpState.use();
   const { params, nonce } = ui.use();
   const [view, setView] = useState<"hub" | "web" | "ftp" | "lan">((params.view as "lan") ?? "web");
@@ -1539,11 +1554,11 @@ export default function Transfer() {
             <div className="mt-2 space-y-2 text-[0.95rem] text-ink2">
               <div>Upload photos, videos, PDFs & APKs (up to 2 GB) straight from your phone or laptop browser to <span className="mono">/sdcard/Download</span>.</div>
               <div className="flex items-center gap-2 text-[0.86rem] text-muted">
-                <Wifi size={14} /> {s.server ? `Live at ${s.serverUrl || `http://${getLanIp()}:8088`} · PIN ${s.pin}` : native ? `LAN IP ${getLanIp()} · Port 8088` : "Laptop browser preview"}
+                <Wifi size={14} /> {s.server ? `Live at ${s.serverUrl || `http://${getLanIp()}:8088`} · ${lp.pinEnabled ? `PIN ${lp.pin}` : "Open LAN"}` : native ? `LAN IP ${getLanIp()} · Port 8088` : "Laptop browser preview"}
               </div>
             </div>
             <div className="mt-4 flex items-center gap-2 text-[0.9rem] font-semibold text-accent">
-              <ShieldCheck size={15} /> PIN-protected local HTTP server ›
+              <ShieldCheck size={15} /> Send-to-TV &amp; local HTTP server ›
             </div>
           </button>
           <button className={tile} onClick={() => setView("ftp")}>

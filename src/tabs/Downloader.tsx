@@ -675,8 +675,19 @@ export default function Downloader() {
       recordCompletedDownload(name, size, dlUrl);
       prev?.(name, size, dlUrl);
     };
+    const onSendToTv = (ev: Event) => {
+      const d = (ev as CustomEvent<{ url?: string; resolvedType?: string; title?: string }>).detail;
+      if (!d?.url || d.resolvedType === "video") return;
+      // On native Android, MainActivity downloads the real file and fires __onNativeDownload on completion.
+      if (isNativeApk()) return;
+      let host = "send-to-tv";
+      try { host = new URL(d.url).host || host; } catch { /* ignore */ }
+      enqueue(d.title || "sent-file", 12e6, host, [d.url], undefined, d.resolvedType === "apk");
+    };
+    window.addEventListener("omnivault-send-to-tv", onSendToTv);
     return () => {
       window.__onNativeDownload = prev;
+      window.removeEventListener("omnivault-send-to-tv", onSendToTv);
     };
   }, []);
   const currentDl = list.find((x) => x.id === selected) ?? list[0];

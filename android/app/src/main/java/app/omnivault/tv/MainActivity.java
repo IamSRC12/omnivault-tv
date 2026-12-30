@@ -195,6 +195,31 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onSendToTv(String id, String url, String requestedType, String resolvedType, String title) {
+                runOnUiThread(() -> {
+                    try {
+                        JSONObject payload = new JSONObject();
+                        payload.put("id", id);
+                        payload.put("url", url);
+                        payload.put("type", requestedType);
+                        payload.put("resolvedType", resolvedType);
+                        payload.put("title", title);
+                        if (webView != null) {
+                            String js = "window.__OMNIVAULT_NATIVE__=true;"
+                                    + "window.__onNativeSendToTv && window.__onNativeSendToTv("
+                                    + JSONObject.quote(payload.toString()) + ");";
+                            webView.evaluateJavascript(js, null);
+                        }
+                    } catch (Exception e) {
+                        Log.w(TAG, "onSendToTv dispatch failed", e);
+                    }
+                });
+                if ("pdf".equals(resolvedType) || "apk".equals(resolvedType) || "download".equals(resolvedType)) {
+                    downloadSendToTvAsync(id, url, title, resolvedType);
+                }
+            }
+
+            @Override
             public void onServerStopped(String reason) {
                 Log.i(TAG, "WebConnectServer stopped: " + reason);
             }
@@ -898,6 +923,41 @@ public class MainActivity extends Activity {
             if (webConnectServer != null) {
                 webConnectServer.stop();
             }
+        }
+
+        @JavascriptInterface
+        public void setWebConnectPin(String pin) {
+            if (webConnectServer != null) {
+                webConnectServer.setPin(pin);
+            }
+        }
+
+        @JavascriptInterface
+        public String getWebConnectStatus() {
+            try {
+                JSONObject o = new JSONObject();
+                boolean running = webConnectServer != null && webConnectServer.isRunning();
+                int port = webConnectServer != null ? webConnectServer.getPort() : 8088;
+                String ip = WebConnectServer.detectLocalIpAddress();
+                o.put("running", running);
+                o.put("ip", ip);
+                o.put("port", port);
+                o.put("pinRequired", webConnectServer != null && webConnectServer.isPinRequired());
+                o.put("url", running ? "http://" + ip + ":" + port : "");
+                return o.toString();
+            } catch (Exception e) {
+                return "{}";
+            }
+        }
+
+        @JavascriptInterface
+        public boolean openPdfFile(String path) {
+            return launchExternalPdfViewer(path);
+        }
+
+        @JavascriptInterface
+        public void downloadSendToTvUrl(String id, String url, String title, String resolvedType) {
+            downloadSendToTvAsync(id, url, title, resolvedType);
         }
 
         @JavascriptInterface
@@ -1849,6 +1909,237 @@ public class MainActivity extends Activity {
             return "https://" + u;
         }
         return null;
+    }
+
+    private boolean launchExternalPdfViewer(String path) {
+        try {
+            if (path == null || path.isEmpty()) return false;
+            File f = new File(path);
+            if (!f.exists()) return false;
+            Uri uri = OmniFileProvider.uriForFile(f);
+            Intent viewIntent = new Intent(Intent.ACTION_VIEW);
+            viewIntent.setDataAndType(uri, "application/pdf");
+            viewIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            if (viewIntent.resolveActivity(getPackageManager()) == null) {
+                return false;
+            }
+            startActivity(viewIntent);
+            return true;
+        } catch (Exception e) {
+            Log.w(TAG, "launchExternalPdfViewer failed: " + path, e);
+            return false;
+        }
+    }
+
+    private void emitSendToTvProgress(String id, String status, long downloaded, long total, String path, String error) {
+        runOnUiThread(() -> {
+            if (webView == null) return;
+            try {
+                JSONObject o = new JSONObject();
+                o.put("id", id != null ? id : "");
+                o.put("status", status != null ? status : "downloading");
+                o.put("downloadedBytes", Math.max(0L, downloaded));
+                o.put("totalBytes", Math.max(0L, total));
+                if (path != null && !path.isEmpty()) o.put("path", path);
+                if (error != null && !error.isEmpty()) o.put("error", error);
+                webView.evaluateJavascript(
+                        "window.__onNativeSendToTvProgress && window.__onNativeSendToTvProgress("
+                                + JSONObject.quote(o.toString()) + ");",
+                        null
+                );
+            } catch (Exception ignored) {
+            }
+        });
+    }
+
+    private void downloadSendToTvAsync(final String id, final String urlStr, final String title, final String resolvedType) {
+        ioPool.execute(() -> {
+            emitSendToTvProgress(id, "downloading", 0L, 0L, null, null);
+            File dest = null;
+            try {
+                File dir;
+                if ("pdf".equals(resolvedType)) {
+                    File pubDl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    if (pubDl != null && (pubDl.exists() || pubDl.mkdirs()) && pubDl.canWrite()) {
+                        dir = pubDl;
+                    } else {
+                        dir = new File(getCacheDir(), "send-to-tv-pdfs");
+                        if (!dir.exists()) //noinspection ResultOfMethodCallIgnored
+                            dir.mkdirs();
+                    }
+                } else {
+                    dir = webConnectServer != null ? webConnectServer.getDownloadDir()
+                            : Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                    if (dir == null || (!dir.exists() && !dir.mkdirs())) {
+                        dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
+                    }
+                    if (dir != null && !dir.exists()) //noinspection ResultOfMethodCallIgnored
+                        dir.mkdirs();
+                }
+
+                String fileName = WebConnectServer.sanitizeFilename(title);
+                if (fileName.isEmpty()) {
+                    fileName = WebConnectServer.sanitizeFilename(WebConnectServer.deriveTitleFromUrl(urlStr, ""));
+                }
+                if ("pdf".equals(resolvedType) && !fileName.toLowerCase(Locale.US).endsWith(".pdf")) {
+                    fileName += ".pdf";
+                } else if ("apk".equals(resolvedType) && !fileName.toLowerCase(Locale.US).matches(".*\\.(apk|apks|xapk)$")) {
+                    fileName += ".apk";
+                }
+                if (fileName.isEmpty()) fileName = "sent-" + System.currentTimeMillis() + ".bin";
+                dest = WebConnectServer.allocateUniqueFile(dir, fileName);
+
+                // Probe HEAD for content length and HTTP Range support
+                long totalLen = -1L;
+                boolean supportsRange = false;
+                String finalUrl = urlStr;
+                HttpURLConnection head = null;
+                try {
+                    head = (HttpURLConnection) new URL(urlStr).openConnection();
+                    head.setRequestMethod("HEAD");
+                    head.setInstanceFollowRedirects(true);
+                    head.setConnectTimeout(10000);
+                    head.setReadTimeout(10000);
+                    int hc = head.getResponseCode();
+                    if (hc >= 200 && hc < 300) {
+                        totalLen = head.getContentLengthLong();
+                        String ar = head.getHeaderField("Accept-Ranges");
+                        supportsRange = ar != null && ar.toLowerCase(Locale.US).contains("bytes");
+                        finalUrl = head.getURL().toString();
+                    }
+                } catch (Exception ignored) {
+                } finally {
+                    if (head != null) head.disconnect();
+                }
+
+                long downloaded;
+                if (supportsRange && totalLen >= 2L * 1024L * 1024L) {
+                    downloaded = downloadMultiThreaded(id, finalUrl, dest, totalLen, 4);
+                } else {
+                    downloaded = downloadSingleStream(id, finalUrl, dest, totalLen);
+                }
+
+                scanMediaFile(dest.getAbsolutePath());
+                final String absPath = dest.getAbsolutePath();
+                final String finalName = dest.getName();
+                final long finalSize = downloaded;
+                notifyNativeDownload(finalName, finalSize, urlStr);
+                emitSendToTvProgress(id, "ready", finalSize, Math.max(finalSize, totalLen), absPath, null);
+
+                runOnUiThread(() -> {
+                    if ("apk".equals(resolvedType)) {
+                        Intent i = new Intent(Intent.ACTION_VIEW);
+                        i.setDataAndType(OmniFileProvider.uriForFile(new File(absPath)), "application/vnd.android.package-archive");
+                        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                        try {
+                            startActivity(i);
+                        } catch (Exception ex) {
+                            Toast.makeText(MainActivity.this, "Enable Install Unknown Apps for OmniVault", Toast.LENGTH_LONG).show();
+                        }
+                    } else if ("pdf".equals(resolvedType)) {
+                        launchExternalPdfViewer(absPath);
+                    }
+                });
+            } catch (Exception e) {
+                if (dest != null && dest.exists()) //noinspection ResultOfMethodCallIgnored
+                    dest.delete();
+                String msg = e.getMessage() != null ? e.getMessage() : "Download failed";
+                Log.w(TAG, "Send-to-TV download failed: " + urlStr, e);
+                emitSendToTvProgress(id, "error", 0L, 0L, null, msg);
+            }
+        });
+    }
+
+    private long downloadSingleStream(String id, String urlStr, File dest, long knownTotal) throws Exception {
+        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
+        conn.setInstanceFollowRedirects(true);
+        conn.setConnectTimeout(15000);
+        conn.setReadTimeout(30000);
+        int code = conn.getResponseCode();
+        if (code < 200 || code >= 300) {
+            conn.disconnect();
+            throw new IOException("HTTP " + code);
+        }
+        long total = conn.getContentLengthLong() > 0 ? conn.getContentLengthLong() : knownTotal;
+        long done = 0L;
+        long lastEmit = 0L;
+        byte[] buf = new byte[65536];
+        try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(dest)) {
+            int n;
+            while ((n = is.read(buf)) > 0) {
+                fos.write(buf, 0, n);
+                done += n;
+                long now = System.currentTimeMillis();
+                if (now - lastEmit > 250L) {
+                    lastEmit = now;
+                    emitSendToTvProgress(id, "downloading", done, Math.max(0L, total), null, null);
+                }
+            }
+            fos.flush();
+        } finally {
+            conn.disconnect();
+        }
+        return done;
+    }
+
+    private long downloadMultiThreaded(String id, String urlStr, File dest, long totalLen, int threads) throws Exception {
+        try (RandomAccessFile raf = new RandomAccessFile(dest, "rw")) {
+            raf.setLength(totalLen);
+        }
+        final java.util.concurrent.atomic.AtomicLong doneAtomic = new java.util.concurrent.atomic.AtomicLong(0L);
+        final java.util.concurrent.atomic.AtomicLong lastEmitAtomic = new java.util.concurrent.atomic.AtomicLong(0L);
+        final java.util.concurrent.atomic.AtomicReference<Exception> errRef = new java.util.concurrent.atomic.AtomicReference<>(null);
+        ExecutorService workers = Executors.newFixedThreadPool(threads);
+        long chunkSize = (totalLen + threads - 1) / threads;
+        java.util.List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+        for (int i = 0; i < threads; i++) {
+            final long start = i * chunkSize;
+            final long end = Math.min(totalLen - 1, start + chunkSize - 1);
+            if (start > end) break;
+            futures.add(workers.submit(() -> {
+                HttpURLConnection conn = null;
+                try (RandomAccessFile part = new RandomAccessFile(dest, "rw")) {
+                    part.seek(start);
+                    conn = (HttpURLConnection) new URL(urlStr).openConnection();
+                    conn.setInstanceFollowRedirects(true);
+                    conn.setConnectTimeout(15000);
+                    conn.setReadTimeout(30000);
+                    conn.setRequestProperty("Range", "bytes=" + start + "-" + end);
+                    int code = conn.getResponseCode();
+                    if (code != 206 && code != 200) {
+                        throw new IOException("HTTP " + code + " on range " + start + "-" + end);
+                    }
+                    try (InputStream is = conn.getInputStream()) {
+                        byte[] buf = new byte[65536];
+                        long remaining = end - start + 1;
+                        while (remaining > 0 && errRef.get() == null) {
+                            int n = is.read(buf, 0, (int) Math.min(buf.length, remaining));
+                            if (n < 0) break;
+                            part.write(buf, 0, n);
+                            remaining -= n;
+                            long done = doneAtomic.addAndGet(n);
+                            long now = System.currentTimeMillis();
+                            long prev = lastEmitAtomic.get();
+                            if (now - prev > 250L && lastEmitAtomic.compareAndSet(prev, now)) {
+                                emitSendToTvProgress(id, "downloading", done, totalLen, null, null);
+                            }
+                        }
+                    }
+                } catch (Exception e) {
+                    errRef.compareAndSet(null, e);
+                } finally {
+                    if (conn != null) conn.disconnect();
+                }
+            }));
+        }
+        for (java.util.concurrent.Future<?> f : futures) {
+            f.get();
+        }
+        workers.shutdownNow();
+        if (errRef.get() != null) {
+            throw errRef.get();
+        }
+        return doneAtomic.get();
     }
 
     static void notifyNativeUpload(final String filename, final long size, final String path) {

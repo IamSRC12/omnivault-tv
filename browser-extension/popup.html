@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>OmniVault Send to TV</title>
+    <link rel="stylesheet" href="./src/popup.css" />
+  </head>
+  <body>
+    <div class="shell">
+      <header class="hdr">
+        <div class="brand">
+          <svg class="logo" viewBox="0 0 32 30" fill="currentColor" aria-hidden="true">
+            <path d="M1 0H14L4 12L1 9Z" />
+            <path d="M17 0H31L31 26Z" />
+            <circle cx="7" cy="22" r="6" />
+          </svg>
+          <div>
+            <div class="brand-title">OmniVault</div>
+            <div class="brand-sub">Send to TV · Zero-Cloud LAN</div>
+          </div>
+        </div>
+        <button id="pingBtn" class="icon-btn" title="Refresh TV status" aria-label="Refresh TV status">↻</button>
+      </header>
+
+      <!-- Active TV selector + live ping status -->
+      <section class="card">
+        <div class="row-between">
+          <label for="tvSelect" class="lbl">Target TV</label>
+          <button id="toggleAddTvBtn" class="link-btn" type="button">+ Add / Manage TVs</button>
+        </div>
+
+        <select id="tvSelect" class="select"></select>
+
+        <div id="statusBar" class="status-bar offline">
+          <span id="statusDot" class="dot"></span>
+          <div class="status-copy">
+            <div id="statusTitle" class="status-title">No TV configured</div>
+            <div id="statusMeta" class="status-meta">Add your Fire TV / Android TV IP:8088 below</div>
+          </div>
+        </div>
+
+        <div id="tvManager" class="tv-manager hidden">
+          <form id="tvForm" class="tv-form">
+            <input id="tvId" type="hidden" />
+            <input id="tvNickname" class="input" type="text" placeholder="Nickname (e.g. Living Room Fire TV)" maxlength="40" />
+            <div class="grid-2">
+              <input id="tvAddress" class="input mono" type="text" placeholder="192.168.1.45:8088" required />
+              <input id="tvPin" class="input mono" type="text" inputmode="numeric" maxlength="4" placeholder="PIN (optional)" />
+            </div>
+            <div class="form-actions">
+              <button id="saveTvBtn" class="btn primary" type="submit">Save TV</button>
+              <button id="cancelTvBtn" class="btn ghost hidden" type="button">Cancel</button>
+            </div>
+          </form>
+          <div id="savedTvList" class="saved-tvs"></div>
+        </div>
+      </section>
+
+      <!-- Manual URL beam -->
+      <section class="card">
+        <div class="row-between">
+          <label for="urlInput" class="lbl">Beam URL</label>
+          <button id="useTabBtn" class="link-btn" type="button">Use Current Tab</button>
+        </div>
+        <input id="urlInput" class="input mono" type="url" placeholder="https://example.com/video.mp4, .pdf, .apk..." />
+        <div class="send-row">
+          <select id="typeSelect" class="select compact" aria-label="Route mode">
+            <option value="auto">Auto (Smart)</option>
+            <option value="video">Play Video</option>
+            <option value="pdf">PDF</option>
+            <option value="apk">APK</option>
+            <option value="download">Download</option>
+          </select>
+          <button id="sendBtn" class="btn primary send-btn" type="button">Send to TV</button>
+        </div>
+        <div id="feedback" class="feedback hidden" role="status"></div>
+      </section>
+
+      <!-- Last 10 sent items -->
+      <section class="card history-card">
+        <div class="row-between">
+          <span class="lbl">Recent Sends (Last 10)</span>
+          <button id="clearHistoryBtn" class="link-btn muted" type="button">Clear</button>
+        </div>
+        <div id="historyList" class="history-list">
+          <div class="empty">Nothing sent yet. Right-click any link, video, or page!</div>
+        </div>
+      </section>
+    </div>
+    <script type="module" src="./src/popup.ts"></script>
+  </body>
+</html>

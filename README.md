@@ -72,32 +72,57 @@ Built-in viewers inside **Files**: **PDF reader** (`pdfjs-dist` with inline work
 
 ```mermaid
 flowchart LR
-  subgraph Input["Input & Navigation"]
-    DPAD["D-Pad / Remote Skin\n(Fire TV & Mi TV)"]
-    KBD["Laptop Keyboard\n(Short OK vs 450ms Hold)"]
+  subgraph PC["PC Browser (Chrome / Brave / Edge)"]
+    EXT["Send-to-TV MV3 Extension\n(Context Menu + Popup)"]
+    HIST["Local History & Multi-TV\n(chrome.storage.local)"]
+    EXT --- HIST
   end
 
-  subgraph Core["OmniVault TV Core (Single-File React 19 Bundle)"]
-    STORE["External Stores\nui · theme · files · jobs"]
-    VFS["Virtual File System\n(zip.js + Local Drag/Drop)"]
-    ENG["Client-Side Engines\npdfjs · sql.js · @noble"]
-    MEDIA["Media Engine\n(Web Audio + OSD Player)"]
-    THEME["Surface & Contrast Guard\n(Mica · Glass · OLED)"]
+  subgraph LAN["Zero-Cloud Local LAN (:8088)"]
+    PING["GET /api/ping\ndevice · version · pinRequired"]
+    BEAM["POST /api/send-to-tv\nX-Pin / JSON url · type · title"]
   end
 
-  subgraph Targets["Delivery Targets"]
-    WEB["Browser / start.bat\n(vite preview :4173)"]
-    APK["OmniVault-TV.apk\n(Android TV Leanback WebView)"]
+  subgraph TV["OmniVault TV (Fire TV / Android TV)"]
+    WCS["WebConnectServer.java\n(Pure-Java HTTP + CORS + PIN)"]
+    ROUTE{"Smart Auto-Router"}
+    MEDIA["Media Player\n(.mp4 · .mkv · .m3u8 · .webm)"]
+    PDF["PDF Cache + Intent\n(Built-in / FireTV-PDF-Viewer)"]
+    APK["Multi-Thread Downloader\n→ Package Installer Intent"]
+    DL["Downloader Queue\n(4-Thread HTTP Range)"]
+    TOAST["10-Foot Liquid Glass Toast\n(D-Pad Quick Action)"]
+    UI["React 19 Core\n(Settings · Transfer · Files · Vault)"]
   end
 
-  DPAD --> STORE
-  KBD --> STORE
-  STORE --> VFS
-  STORE --> ENG
-  STORE --> MEDIA
-  STORE --> THEME
-  Core --> WEB
-  Core --> APK
+  EXT -->|"1. Status Check"| PING
+  EXT -->|"2. 1-Click Beam"| BEAM
+  PING --> WCS
+  BEAM --> WCS
+  WCS --> TOAST
+  WCS --> ROUTE
+  ROUTE -->|"video"| MEDIA
+  ROUTE -->|"pdf"| PDF
+  ROUTE -->|"apk"| APK
+  ROUTE -->|"download / fallback"| DL
+  WCS <--> UI
+  TOAST --> UI
+```
+
+### Send to TV (Zero-Cloud Browser Extension)
+
+Right-click any video link, `<video>`/`<audio>` element, PDF, APK, or webpage in Chrome, Brave, or Edge and beam it straight to `OmniVault TV` over your local Wi-Fi — zero cloud servers, zero remote typing.
+
+1. Turn on **Transfer → Web Connect** on `OmniVault TV` (optional 4-digit pairing PIN toggle lives in **Settings → Security**, default ON).
+2. Load `browser-extension/dist/` unpacked at `chrome://extensions` (or `edge://extensions` / `brave://extensions`) — or grab `OmniVault-SendToTV-Extension.zip` from Releases.
+3. Add your TV IP:port (e.g. `192.168.1.45:8088`) and PIN in the extension popup, confirm the live green `/api/ping` dot, and right-click any link → **Send to OmniVault TV**.
+
+Build the extension from source:
+
+```bash
+cd browser-extension
+npm install
+npm test
+npm run build
 ```
 
 ### Repository Layout
@@ -125,11 +150,12 @@ flowchart LR
 │   │   ├── theme.ts            # 8 presets, surface tiers, wallpapers, contrast guard
 │   │   └── util.ts             # Formatting & MD5 / SHA-1 / SHA-256 hashing
 │   └── tabs/                   # Home, Files, Media, Transfer, Downloader, Apps, Settings
+├── browser-extension/          # Zero-cloud MV3 Send-to-TV extension (Chrome/Brave/Edge)
 ├── android/                    # Native Android TV / Fire TV wrapper (MainActivity, BrowserActivity, WebConnectServer, FtpServer)
 ├── .env.example                # Optional BYO OAuth Client IDs & VITE_APK flag (zero secrets)
 ├── assets/banner.svg           # Vector hero banner
 ├── start.bat                   # One-click Windows offline launcher
-└── .github/workflows/ci.yml    # Type-check, single-file web build & code-split APK CI
+└── .github/workflows/          # CI (TV + extension tests/builds) & Release (APK + Extension ZIP + SHA256SUMS)
 ```
 
 ## Laptop-as-TV-Remote

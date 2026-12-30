@@ -1,0 +1,130 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build TV frontend (code-split APK bundle)
+        run: |
+          npm ci
+          npx tsc --noEmit
+          npm test
+          npm run build:apk
+
+      - name: Build & package Send-to-TV MV3 extension
+        run: |
+          cd browser-extension
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+          cd dist
+          zip -r ../../OmniVault-SendToTV-Extension.zip .
+
+      - name: Build signed OmniVault-TV.apk
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT="$(ls -d "$SDK/build-tools"/35.* 2>/dev/null | sort -V | tail -n1)"
+          if [ -z "$BT" ]; then
+            BT="$(ls -d "$SDK/build-tools"/* | sort -V | tail -n1)"
+          fi
+          PLATFORM="$(ls -d "$SDK/platforms"/android-35 2>/dev/null || ls -d "$SDK/platforms"/android-* | sort -V | tail -n1)"
+          ANDROID_JAR="$PLATFORM/android.jar"
+
+          rm -rf android/app/src/main/assets android/app/build/ci
+          mkdir -p android/app/src/main/assets android/app/build/ci/{res_compiled,gen,classes,dex}
+          cp -r dist/* android/app/src/main/assets/
+
+          "$BT/aapt2" compile --dir android/app/src/main/res -o android/app/build/ci/res_compiled/resources.zip
+          "$BT/aapt2" link \
+            -o android/app/build/ci/base.apk \
+            -I "$ANDROID_JAR" \
+            --manifest android/app/src/main/AndroidManifest.xml \
+            --java android/app/build/ci/gen \
+            -A android/app/src/main/assets \
+            --auto-add-overlay \
+            --min-sdk-version 21 \
+            --target-sdk-version 35 \
+            android/app/build/ci/res_compiled/resources.zip
+
+          find android/app/src/main/java android/app/build/ci/gen -name '*.java' > android/app/build/ci/sources.txt
+          javac --release 11 -encoding UTF-8 -Xlint:unchecked -classpath "$ANDROID_JAR" -d android/app/build/ci/classes @android/app/build/ci/sources.txt
+          "$BT/d8" --min-api 21 --lib "$ANDROID_JAR" --output android/app/build/ci/dex $(find android/app/build/ci/classes -name '*.class')
+
+          cp android/app/build/ci/base.apk android/app/build/ci/unaligned.apk
+          (cd android/app/build/ci/dex && zip -u ../unaligned.apk classes.dex)
+          "$BT/zipalign" -f -p 4 android/app/build/ci/unaligned.apk android/app/build/ci/aligned.apk
+
+          KEYSTORE="$HOME/.android/release-temp.keystore"
+          mkdir -p "$HOME/.android"
+          KS_PASS="${KEYSTORE_PASS:-android}"
+          KEY_PASS="${KEY_PASS:-android}"
+          KEY_ALIAS="${KEY_ALIAS:-androiddebugkey}"
+          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ]; then
+            echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE"
+          else
+            keytool -genkeypair -v -keystore "$KEYSTORE" -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=OmniVault Release,O=OmniVault,C=US"
+          fi
+
+          "$BT/apksigner" sign \
+            --ks "$KEYSTORE" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out OmniVault-TV.apk \
+            android/app/build/ci/aligned.apk
+          "$BT/apksigner" verify --verbose OmniVault-TV.apk
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          sha256sum OmniVault-TV.apk OmniVault-SendToTV-Extension.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload release artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            OmniVault-TV.apk
+            OmniVault-SendToTV-Extension.zip
+            SHA256SUMS.txt
+          generate_release_notes: true
+
+      - name: Upload workflow artifacts (manual dispatch)
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v4
+        with:
+          name: omnivault-release-bundle
+          path: |
+            OmniVault-TV.apk
+            OmniVault-SendToTV-Extension.zip
+            SHA256SUMS.txt

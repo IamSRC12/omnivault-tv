@@ -12,6 +12,7 @@ dist/
 
 # Archives, dumps & local scratch
 *.zip
+SHA256SUMS.txt
 code.txt
 CODE.TXT
 AGENT.md

@@ -55,6 +55,7 @@ public class WebConnectServer {
         void onFileUploaded(String filename, long size, String absolutePath);
         void onOAuthCallback(String provider, String accountId, String accessToken, String code);
         void onCloudClientIdReceived(String provider, String clientId, String clientSecret, String label, String clientType);
+        void onSendToTv(String id, String url, String requestedType, String resolvedType, String title);
         void onServerStopped(String reason);
     }
 
@@ -185,6 +186,33 @@ public class WebConnectServer {
         return activePort;
     }
 
+    public boolean isPinRequired() {
+        String p = this.activePin;
+        return p != null && !p.isEmpty();
+    }
+
+    public void setPin(String pin) {
+        this.activePin = pin != null ? pin.trim() : "";
+    }
+
+    public String getAppVersion() {
+        try {
+            String v = appContext.getPackageManager()
+                    .getPackageInfo(appContext.getPackageName(), 0).versionName;
+            return (v != null && !v.isEmpty()) ? v : "7.6";
+        } catch (Exception e) {
+            return "7.6";
+        }
+    }
+
+    public String getDeviceName() {
+        String model = android.os.Build.MODEL;
+        if (model != null && !model.trim().isEmpty()) {
+            return "OmniVault TV (" + model.trim() + ")";
+        }
+        return "OmniVault TV";
+    }
+
     public File getDownloadDir() {
         File pub = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
         if (pub != null && (pub.exists() || pub.mkdirs()) && pub.canWrite()) {
@@ -285,6 +313,24 @@ public class WebConnectServer {
                 json.put("port", activePort);
                 json.put("pinRequired", !activePin.isEmpty());
                 sendJson(out, 200, "OK", json.toString());
+                return;
+            }
+
+            if ("GET".equals(method) && "/api/ping".equals(path)) {
+                JSONObject json = new JSONObject();
+                json.put("ok", true);
+                json.put("name", "OmniVault TV");
+                json.put("device", getDeviceName());
+                json.put("version", getAppVersion());
+                json.put("ip", detectLocalIpAddress());
+                json.put("port", activePort);
+                json.put("pinRequired", isPinRequired());
+                sendJson(out, 200, "OK", json.toString());
+                return;
+            }
+
+            if ("POST".equals(method) && "/api/send-to-tv".equals(path)) {
+                handleSendToTv(s.getInetAddress(), in, out, headers, queryParams);
                 return;
             }
 
@@ -932,6 +978,9 @@ public class WebConnectServer {
                 + "st=document.getElementById('status'),list=document.getElementById('list'),files=[],verifiedPin='';"
                 + "var qsPin=new URLSearchParams(window.location.search||'').get('pin');"
                 + "if(qsPin){pin.value=qsPin;}"
+                + "fetch('/status').then(function(r){return r.json();}).then(function(d){"
+                + "if(d&&d.pinRequired===false){verifiedPin='';stepPin.style.display='none';stepUp.style.display='block';}"
+                + "}).catch(function(){});"
                 + "function doConnect(){var v=pin.value.trim();if(!v){pinSt.className='status err';pinSt.textContent='Enter the 4-digit PIN shown on your TV';return;}"
                 + "connBtn.disabled=true;pinSt.className='status';pinSt.textContent='Connecting...';"
                 + "fetch('/verify-pin?pin='+encodeURIComponent(v)).then(function(r){return r.json().then(function(d){return {ok:r.ok,d:d};});})"
@@ -995,6 +1044,142 @@ public class WebConnectServer {
                 + ".catch(function(){h.textContent='Connection lost';p.textContent='Return to OmniVault and retry.';});"
                 + "})();"
                 + "</script></body></html>";
+    }
+
+    private void handleSendToTv(
+            InetAddress remoteAddr,
+            BufferedInputStream in,
+            BufferedOutputStream out,
+            Map<String, String> headers,
+            Map<String, String> queryParams
+    ) throws Exception {
+        if (remoteAddr == null || !(remoteAddr.isLoopbackAddress() || remoteAddr.isSiteLocalAddress())) {
+            sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"LAN requests only\"}");
+            return;
+        }
+        long len = parseContentLength(headers.get("content-length"));
+        if (len <= 0 || len > 64 * 1024) {
+            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid JSON payload size\"}");
+            return;
+        }
+        byte[] body = readExactBytes(in, len, 64 * 1024);
+        JSONObject json;
+        try {
+            json = new JSONObject(new String(body, StandardCharsets.UTF_8));
+        } catch (Exception e) {
+            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Malformed JSON body\"}");
+            return;
+        }
+
+        String candidatePin = headers.get("x-pin");
+        if (candidatePin == null || candidatePin.trim().isEmpty()) {
+            candidatePin = json.optString("pin", "");
+        }
+        if (candidatePin == null || candidatePin.trim().isEmpty()) {
+            candidatePin = queryParams.get("pin");
+        }
+        if (!verifyPin(candidatePin)) {
+            sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"Invalid or missing pairing PIN\"}");
+            return;
+        }
+
+        String url = json.optString("url", "").trim();
+        if (!isValidHttpUrl(url)) {
+            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"URL must be a valid http:// or https:// address\"}");
+            return;
+        }
+
+        String requestedType = json.optString("type", "auto").trim().toLowerCase(Locale.US);
+        if (requestedType.isEmpty()) requestedType = "auto";
+        if (!"auto".equals(requestedType)
+                && !"video".equals(requestedType)
+                && !"download".equals(requestedType)
+                && !"pdf".equals(requestedType)
+                && !"apk".equals(requestedType)) {
+            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"type must be auto, video, download, pdf, or apk\"}");
+            return;
+        }
+
+        String resolvedType = "auto".equals(requestedType) ? classifySendUrl(url) : requestedType;
+        String rawTitle = json.optString("title", "").trim();
+        String title = deriveTitleFromUrl(url, rawTitle);
+        String id = "stv-" + Long.toHexString(System.currentTimeMillis()) + "-" + Long.toHexString(System.nanoTime() & 0xffffL);
+
+        touchActivity();
+        if (callback != null) {
+            callback.onSendToTv(id, url, requestedType, resolvedType, title);
+        }
+
+        JSONObject resp = new JSONObject();
+        resp.put("ok", true);
+        resp.put("id", id);
+        resp.put("url", url);
+        resp.put("type", requestedType);
+        resp.put("resolvedType", resolvedType);
+        resp.put("title", title);
+        resp.put("status", "queued");
+        sendJson(out, 200, "OK", resp.toString());
+    }
+
+    static boolean isValidHttpUrl(String rawUrl) {
+        if (rawUrl == null || rawUrl.isEmpty() || rawUrl.length() > 4096) return false;
+        try {
+            URL u = new URL(rawUrl);
+            String proto = u.getProtocol().toLowerCase(Locale.US);
+            String host = u.getHost();
+            return ("http".equals(proto) || "https".equals(proto)) && host != null && !host.isEmpty();
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    static String classifySendUrl(String rawUrl) {
+        String path = rawUrl;
+        try {
+            path = new URL(rawUrl).getPath();
+        } catch (Exception ignored) {
+            int q = path.indexOf('?');
+            if (q >= 0) path = path.substring(0, q);
+            int h = path.indexOf('#');
+            if (h >= 0) path = path.substring(0, h);
+        }
+        try {
+            path = URLDecoder.decode(path, "UTF-8");
+        } catch (Exception ignored) {
+        }
+        String lower = path.toLowerCase(Locale.US);
+        int dot = lower.lastIndexOf('.');
+        if (dot < 0 || dot == lower.length() - 1) return "download";
+        String ext = lower.substring(dot + 1);
+        if ("mp4".equals(ext) || "mkv".equals(ext) || "m3u8".equals(ext) || "mpd".equals(ext)
+                || "webm".equals(ext) || "mov".equals(ext) || "avi".equals(ext)
+                || "m4v".equals(ext) || "ts".equals(ext) || "flv".equals(ext) || "wmv".equals(ext)) {
+            return "video";
+        }
+        if ("pdf".equals(ext)) return "pdf";
+        if ("apk".equals(ext) || "apks".equals(ext) || "xapk".equals(ext)) return "apk";
+        return "download";
+    }
+
+    static String deriveTitleFromUrl(String rawUrl, String explicitTitle) {
+        if (explicitTitle != null && !explicitTitle.trim().isEmpty()) {
+            String t = explicitTitle.trim();
+            return t.length() > 140 ? t.substring(0, 140) : t;
+        }
+        try {
+            URL u = new URL(rawUrl);
+            String path = u.getPath();
+            if (path != null && !path.isEmpty()) {
+                int slash = path.lastIndexOf('/');
+                String last = slash >= 0 ? path.substring(slash + 1) : path;
+                try { last = URLDecoder.decode(last, "UTF-8"); } catch (Exception ignored) {}
+                last = last.trim();
+                if (!last.isEmpty()) return last.length() > 140 ? last.substring(0, 140) : last;
+            }
+            if (u.getHost() != null && !u.getHost().isEmpty()) return u.getHost();
+        } catch (Exception ignored) {
+        }
+        return rawUrl.length() > 140 ? rawUrl.substring(0, 140) : rawUrl;
     }
 
     private void handleCloudClientId(

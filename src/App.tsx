@@ -1,5 +1,6 @@
 import { Component, lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Header, HoldRingHud, RemoteHud, Toasts, VolumeHud } from "@/components/Chrome";
+import { SendToTvOverlay } from "@/components/SendToTvOverlay";
 import { PinPad } from "@/components/ui";
 import {
   cancelPendingHold,
@@ -16,9 +17,15 @@ import {
   useRemote,
 } from "@/lib/dpad";
 import { go, type Tab, toast, ui } from "@/lib/store";
+import {
+  patchSendToTvItem,
+  syncLanPinToNative,
+  upsertSendToTvItem,
+  validateSendPayload,
+} from "@/lib/sendToTv";
 import { cssVars, theme } from "@/lib/theme";
 import { getPermissions, isNativeRuntime, requestNativePermissions } from "@/lib/native";
-import { ensureCloudMount, get, ingestFiles, loadCloudDir, loadNativeDirAsync, refreshNativeStorage } from "@/lib/vfs";
+import { add, ensureCloudMount, findOrCreateNativeNode, get, ingestFiles, loadCloudDir, loadNativeDirAsync, refreshNativeStorage } from "@/lib/vfs";
 import {
   cloudStore,
   exchangeAccountOAuthCode,
@@ -36,7 +43,7 @@ import {
 } from "@/lib/cloud";
 import { kindOf } from "@/lib/util";
 import { JobsPanel } from "@/files/jobs";
-import { openItem } from "@/media/engine";
+import { openItem, playVideo } from "@/media/engine";
 import Home from "@/tabs/Home";
 import Files from "@/tabs/Files";
 import Media, { MusicBar } from "@/tabs/Media";
@@ -383,12 +390,99 @@ export default function App() {
         }
       }, 250);
     };
+    window.__onNativeSendToTv = (rawJson: string) => {
+      try {
+        const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+        const checked = validateSendPayload(parsed);
+        if (!checked.ok) {
+          toast(`Send to TV rejected: ${checked.error}`);
+          return;
+        }
+        const id = typeof parsed.id === "string" && parsed.id ? parsed.id : `stv-${Date.now()}`;
+        const { url, type, resolvedType, title } = checked.value;
+        const safeName = title.replace(/[\\/:*?"<>|]/g, "_");
+        let fileId: string | undefined;
+        let status: "arrived" | "downloading" | "ready" | "playing" = "arrived";
+
+        if (resolvedType === "video") {
+          const mediaName = /\.(mp4|mkv|m3u8|mpd|webm|mov|avi|m4v|ts)$/i.test(safeName) ? safeName : `${safeName}.mp4`;
+          fileId = add("downloads", {
+            name: mediaName,
+            size: 0,
+            mtime: Date.now(),
+            url,
+            note: "Beamed via Send to TV",
+          });
+          if (type === "video") {
+            playVideo(fileId);
+            status = "playing";
+          }
+        } else {
+          status = isNativeRuntime() ? "downloading" : "arrived";
+        }
+
+        upsertSendToTvItem({
+          id,
+          url,
+          title,
+          requestedType: type,
+          resolvedType,
+          status,
+          downloadedBytes: 0,
+          totalBytes: 0,
+          fileId,
+          createdAt: Date.now(),
+        });
+        window.dispatchEvent(new CustomEvent("omnivault-send-to-tv", { detail: { id, url, type, resolvedType, title, fileId } }));
+      } catch (err) {
+        toast(`Send to TV error: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    };
+    window.__onNativeSendToTvProgress = (rawJson: string) => {
+      try {
+        const data = JSON.parse(rawJson) as {
+          id?: string;
+          status?: "downloading" | "ready" | "error";
+          downloadedBytes?: number;
+          totalBytes?: number;
+          path?: string;
+          error?: string;
+        };
+        if (!data.id) return;
+        let fileId: string | undefined;
+        if (data.status === "ready" && data.path) {
+          const existing = findOrCreateNativeNode(
+            data.path,
+            data.path.split(/[\\/]/).pop() || "download",
+            data.downloadedBytes || 0,
+            Date.now(),
+            "downloads",
+          );
+          fileId = existing;
+          void loadNativeDirAsync("downloads");
+        }
+        patchSendToTvItem(data.id, {
+          status: data.status || "downloading",
+          downloadedBytes: data.downloadedBytes ?? 0,
+          totalBytes: data.totalBytes ?? 0,
+          path: data.path,
+          fileId,
+          error: data.error,
+          createdAt: Date.now(),
+        });
+      } catch {
+        /* ignore malformed progress payloads */
+      }
+    };
+    syncLanPinToNative();
     return () => {
       if (fsTimer !== null) window.clearTimeout(fsTimer);
       window.removeEventListener("message", onMessage);
       delete window.__onNativeOAuth;
       delete window.__onNativeCloudClientId;
       delete window.__onNativeFsChanged;
+      delete window.__onNativeSendToTv;
+      delete window.__onNativeSendToTvProgress;
     };
   }, []);
 
@@ -523,6 +617,7 @@ export default function App() {
           <AudioPlayer />
         </Suspense>
         <InstallerHost />
+        <SendToTvOverlay />
         <Toasts />
         {locked && t.appPin && <AppLock onUnlock={() => setLocked(false)} />}
         {dragging && (

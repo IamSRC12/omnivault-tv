@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowRight, Check, Download, Gamepad2, LayoutGrid, Lock, Palette, PieChart, ShieldCheck, Upload } from "lucide-react";
+import { ArrowLeft, ArrowRight, Check, Download, Gamepad2, LayoutGrid, Lock, Palette, PieChart, RefreshCw, ShieldCheck, Upload, Wifi } from "lucide-react";
 import { AnalyzerBody } from "@/components/Analyzer";
 import { Btn, Modal, PinPad, Seg, Toggle } from "@/components/ui";
 import { getDeviceInfo, getPermissions, isNativeRuntime, openInstallUnknownAppsSettings, openNativeAppSettings, requestNativePermissions, type NativePermissions } from "@/lib/native";
-import { toast, ui } from "@/lib/store";
+import { lanPairing, regenerateLanPin, setLanPinEnabled } from "@/lib/sendToTv";
+import { go, toast, ui } from "@/lib/store";
 import {
   applyPreset,
   avgColor,
@@ -254,9 +255,41 @@ function Display() {
 
 function Security({ onLock }: { onLock: () => void }) {
   const t = theme.use();
+  const lp = lanPairing.use();
   const [setting, setSetting] = useState(false);
   return (
     <div className="space-y-4">
+      <Block title="Send to TV & LAN Pairing PIN">
+        <Toggle
+          label="Require 4-digit LAN pairing PIN"
+          desc="Default ON — prevents other devices on your Wi-Fi from beaming URLs or uploading files without your PIN"
+          on={lp.pinEnabled}
+          onChange={(on) => {
+            setLanPinEnabled(on);
+            toast(on ? `LAN pairing PIN required (${lp.pin})` : "LAN pairing PIN disabled — local Wi-Fi devices can send freely");
+          }}
+        />
+        <div className="mt-3 flex flex-wrap items-center gap-3 px-3">
+          <div className="rounded-xl border border-line bg-black/30 px-4 py-2">
+            <div className="text-[0.72rem] font-semibold uppercase tracking-[0.1em] text-muted">Pairing PIN</div>
+            <div className="mono text-[1.6rem] leading-tight font-bold tracking-[0.22em] text-accent" dir="ltr">
+              {lp.pinEnabled ? lp.pin : "OFF"}
+            </div>
+          </div>
+          <Btn
+            sm
+            onClick={() => {
+              const next = regenerateLanPin();
+              toast(`New LAN pairing PIN: ${next}`);
+            }}
+          >
+            <RefreshCw size={13} /> Regenerate PIN
+          </Btn>
+          <Btn sm onClick={() => go("Transfer", { view: "web" })}>
+            <Wifi size={13} /> Open Transfer / Web Connect
+          </Btn>
+        </div>
+      </Block>
       <Block title="PIN App Lock">
         <div className="flex items-center gap-2">
           <Btn onClick={() => setSetting(true)}><Lock size={14} /> {t.appPin ? "Change PIN" : "Set PIN"}</Btn>

@@ -20,6 +20,8 @@ interface Window {
   __onNativeOAuth?: (provider: string, accountId: string, accessToken: string, code?: string) => void;
   __onNativeCloudClientId?: (provider: string, clientId: string, clientSecret?: string, label?: string, clientType?: string) => void;
   __onNativeDownload?: (name: string, size: number, url: string) => void;
+  __onNativeSendToTv?: (json: string) => void;
+  __onNativeSendToTvProgress?: (json: string) => void;
   __onCloudProgress?: (jobId: string, done: number, total: number) => void;
   __onPermissionsUpdated?: (json: string) => void;
   __ovNativeOk?: () => void;
@@ -60,6 +62,10 @@ interface Window {
     installApk: (path: string) => boolean;
     startWebConnect: (pin: string, port: number, idleSec: number) => string;
     stopWebConnect: () => void;
+    setWebConnectPin?: (pin: string) => void;
+    getWebConnectStatus?: () => string;
+    openPdfFile?: (path: string) => boolean;
+    downloadSendToTvUrl?: (id: string, url: string, title: string, resolvedType: string) => void;
     startFtpServer?: (port: number, username: string, password: string, anonymous: boolean) => string;
     stopFtpServer?: () => void;
     getFtpStatus?: () => string;

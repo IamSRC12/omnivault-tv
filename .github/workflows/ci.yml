@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   build:
+    name: TV Frontend
     runs-on: ubuntu-latest
 
     steps:
@@ -53,3 +54,40 @@ jobs:
           count=$(find dist/assets -name '*.js' | wc -l)
           echo "Found $count split JS chunks in dist/assets"
           test "$count" -ge 2
+
+  extension:
+    name: Send-to-TV Extension
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: browser-extension
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: browser-extension/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Run unit tests (Vitest)
+        run: npm test
+
+      - name: Build MV3 extension
+        run: npm run build
+
+      - name: Verify extension bundle
+        run: |
+          test -f dist/manifest.json
+          test -f dist/background.js
+          test -f dist/popup.html
+          test -f dist/icons/icon128.png
