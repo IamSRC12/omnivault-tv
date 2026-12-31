@@ -110,4 +110,31 @@ describe("extension HTTP protocol helpers", () => {
     expect(badPin.httpStatus).toBe(403);
     expect(badPin.error).toMatch(/PIN mismatch/i);
   });
+
+  it("rejects non-JSON HTML 200 OK responses on both pingTv and sendToTv", async () => {
+    const htmlFetch = vi.fn().mockImplementation(() =>
+      Promise.resolve(new Response("<html>Router Login</html>", { status: 200, headers: { "Content-Type": "text/html" } })),
+    );
+    const pingRes = await pingTv("192.168.1.1:8088", 1000, htmlFetch as unknown as typeof fetch);
+    expect(pingRes.ok).toBe(false);
+    if (!pingRes.ok) expect(pingRes.error).toMatch(/OmniVault TV/i);
+
+    const sendRes = await sendToTv(
+      { id: "tv1", nickname: "Router", address: "192.168.1.1:8088" },
+      { url: "https://example.com/a.mp4", type: "auto" },
+      1000,
+      htmlFetch as unknown as typeof fetch,
+    );
+    expect(sendRes.ok).toBe(false);
+    expect(sendRes.error).toMatch(/OmniVault TV/i);
+  });
+
+  it("preserves https:// scheme in normalizeTvBaseUrl and handles IPv6", () => {
+    expect(normalizeTvBaseUrl("https://192.168.1.45:8443/")).toBe("https://192.168.1.45:8443");
+    expect(normalizeTvBaseUrl("[::1]:8088")).toBe("http://[::1]:8088");
+  });
+
+  it("surfaces HTTP 429 lockout errors clearly", () => {
+    expect(friendlyFetchError(null, 429, "Too many failed PIN attempts")).toMatch(/too many/i);
+  });
 });

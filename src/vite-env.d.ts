@@ -22,6 +22,7 @@ interface Window {
   __onNativeDownload?: (name: string, size: number, url: string) => void;
   __onNativeSendToTv?: (json: string) => void;
   __onNativeSendToTvProgress?: (json: string) => void;
+  __onNativeServerStopped?: (reason: string) => void;
   __onCloudProgress?: (jobId: string, done: number, total: number) => void;
   __onPermissionsUpdated?: (json: string) => void;
   __ovNativeOk?: () => void;
@@ -63,6 +64,7 @@ interface Window {
     startWebConnect: (pin: string, port: number, idleSec: number) => string;
     stopWebConnect: () => void;
     setWebConnectPin?: (pin: string) => void;
+    setAppLocked?: (locked: boolean) => void;
     getWebConnectStatus?: () => string;
     openPdfFile?: (path: string) => boolean;
     downloadSendToTvUrl?: (id: string, url: string, title: string, resolvedType: string) => void;

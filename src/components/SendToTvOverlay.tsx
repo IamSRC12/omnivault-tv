@@ -1,9 +1,10 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { Download, ExternalLink, FileText, Film, PackagePlus, Play, Wifi, X } from "lucide-react";
 import { dismissSendToTvItem, sendToTvItems, type SendToTvToastItem } from "@/lib/sendToTv";
+import { focusTabContent } from "@/lib/dpad";
 import { isNativeRuntime, nativeInstallApk } from "@/lib/native";
-import { go, toast, ui } from "@/lib/store";
-import { findOrCreateNativeNode } from "@/lib/vfs";
+import { go, toast } from "@/lib/store";
+import { add, findOrCreateNativeNode } from "@/lib/vfs";
 import { fmtSize } from "@/lib/util";
 import { openItem, playVideo } from "@/media/engine";
 import { installApk } from "@/tabs/Apps";
@@ -74,9 +75,18 @@ function runQuickAction(item: SendToTvToastItem) {
     }
     if (item.fileId) {
       playVideo(item.fileId);
-    } else {
-      go("Media", { view: "video" });
+      return;
     }
+    const safeName = item.title.replace(/[\\/:*?"<>|]/g, "_");
+    const mediaName = /\.(mp4|mkv|m3u8|mpd|webm|mov|avi|m4v|ts|flv|wmv)$/i.test(safeName) ? safeName : `${safeName}.mp4`;
+    const streamId = add("downloads", {
+      name: mediaName,
+      size: 0,
+      mtime: Date.now(),
+      url: item.url,
+      note: "Beamed via Send to TV",
+    });
+    playVideo(streamId);
     return;
   }
 
@@ -84,7 +94,8 @@ function runQuickAction(item: SendToTvToastItem) {
     if (item.path && isNativeRuntime()) {
       const openedExternal = window.OmniVaultNative?.openPdfFile?.(item.path);
       if (openedExternal) return;
-      const nodeId = findOrCreateNativeNode(item.path, item.title, item.downloadedBytes, Date.now(), "downloads");
+      const baseName = item.path.split(/[\\/]/).pop() || (item.title.toLowerCase().endsWith(".pdf") ? item.title : `${item.title}.pdf`);
+      const nodeId = findOrCreateNativeNode(item.path, baseName, item.downloadedBytes, Date.now(), "downloads");
       openItem(nodeId, [nodeId]);
       return;
     }
@@ -117,16 +128,25 @@ function runQuickAction(item: SendToTvToastItem) {
 export function SendToTvOverlay() {
   const { items } = sendToTvItems.use();
   const hasItems = items.length > 0;
+  const rootRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!hasItems) return;
     const timer = window.setInterval(() => {
       const now = Date.now();
+      let dismissedFocused = false;
       for (const it of sendToTvItems.get().items) {
         if (it.status === "downloading") continue;
         if (now - it.createdAt > 14000) {
+          const el = rootRef.current;
+          if (el && document.activeElement && el.contains(document.activeElement)) {
+            dismissedFocused = true;
+          }
           dismissSendToTvItem(it.id);
         }
+      }
+      if (dismissedFocused) {
+        setTimeout(() => focusTabContent(), 20);
       }
     }, 1000);
     return () => window.clearInterval(timer);
@@ -136,6 +156,7 @@ export function SendToTvOverlay() {
 
   return (
     <div
+      ref={rootRef}
       className="pointer-events-none absolute right-[2rem] bottom-[2.2rem] z-[62] flex w-[26rem] max-w-[calc(100%-4rem)] flex-col gap-2.5"
       aria-live="polite"
     >
@@ -149,6 +170,14 @@ export function SendToTvOverlay() {
           <div
             key={item.id}
             role="status"
+            onKeyDown={(e) => {
+              if (e.key === "Escape" || e.key === "Backspace") {
+                e.preventDefault();
+                e.stopPropagation();
+                dismissSendToTvItem(item.id);
+                setTimeout(() => focusTabContent(), 20);
+              }
+            }}
             className="rise pointer-events-auto rounded-2xl border border-white/12 bg-[#131419]/95 p-3.5 text-white shadow-[0_18px_48px_rgba(0,0,0,0.68)] backdrop-blur-xl"
           >
             <div className="flex items-start gap-3">
@@ -209,6 +238,3 @@ export function SendToTvOverlay() {
     </div>
   );
 }
-
-/** Helper to avoid unused warning when checking viewer state from overlay modules. */
-export const isSendToTvToastVisible = () => sendToTvItems.get().items.length > 0 && !ui.get().viewer;

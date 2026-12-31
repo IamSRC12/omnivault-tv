@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "Zero-cloud LAN sender for OmniVault TV. Right-click any video, PDF, APK, or webpage to beam it directly to your Fire TV or Android TV.",
   "permissions": ["contextMenus", "storage", "activeTab"],
-  "host_permissions": ["http://*/*"],
+  "host_permissions": ["http://*/*", "https://*/*"],
   "background": {
     "service_worker": "background.js",
     "type": "module"

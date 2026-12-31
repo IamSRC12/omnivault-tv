@@ -6,7 +6,10 @@ import {
   extractUrlExtension,
   isValidHttpUrl,
   isValidPin,
+  patchSendToTvItem,
   resolveSendType,
+  sendToTvItems,
+  upsertSendToTvItem,
   validateSendPayload,
 } from "../sendToTv";
 
@@ -92,5 +95,88 @@ describe("sendToTv PIN header handling", () => {
       "Content-Type": "application/json",
     });
     expect(buildPinHeaders(undefined)).toEqual({});
+  });
+});
+
+describe("sendToTv toast queue & progress resilience", () => {
+  it("preserves prior fileId when intermediate progress patch omits it", () => {
+    sendToTvItems.set({ items: [] });
+    upsertSendToTvItem({
+      id: "stv-keep-id",
+      url: "https://example.com/a.pdf",
+      title: "a.pdf",
+      requestedType: "auto",
+      resolvedType: "pdf",
+      status: "downloading",
+      downloadedBytes: 0,
+      totalBytes: 100,
+      fileId: "node-123",
+      createdAt: 1,
+    });
+    patchSendToTvItem("stv-keep-id", {
+      status: "downloading",
+      downloadedBytes: 50,
+      totalBytes: 100,
+      fileId: undefined,
+    });
+    const item = sendToTvItems.get().items.find((x) => x.id === "stv-keep-id");
+    expect(item?.fileId).toBe("node-123");
+    expect(item?.downloadedBytes).toBe(50);
+  });
+
+  it("does not drop out-of-order ready progress emitted before item arrival", () => {
+    sendToTvItems.set({ items: [] });
+    patchSendToTvItem("stv-early", {
+      status: "ready",
+      downloadedBytes: 2048,
+      totalBytes: 2048,
+      path: "/storage/emulated/0/Download/tiny.pdf",
+    });
+    upsertSendToTvItem({
+      id: "stv-early",
+      url: "https://example.com/tiny.pdf",
+      title: "tiny.pdf",
+      requestedType: "auto",
+      resolvedType: "pdf",
+      status: "downloading",
+      downloadedBytes: 0,
+      totalBytes: 0,
+      createdAt: 2,
+    });
+    const item = sendToTvItems.get().items.find((x) => x.id === "stv-early");
+    expect(item?.status).toBe("ready");
+    expect(item?.downloadedBytes).toBe(2048);
+    expect(item?.path).toBe("/storage/emulated/0/Download/tiny.pdf");
+  });
+
+  it("evicts oldest finished toast instead of an active download when capped at 3", () => {
+    sendToTvItems.set({ items: [] });
+    upsertSendToTvItem({
+      id: "stv-active",
+      url: "https://example.com/big.apk",
+      title: "big.apk",
+      requestedType: "apk",
+      resolvedType: "apk",
+      status: "downloading",
+      downloadedBytes: 10,
+      totalBytes: 100,
+      createdAt: 1,
+    });
+    for (let i = 1; i <= 3; i++) {
+      upsertSendToTvItem({
+        id: `stv-done-${i}`,
+        url: `https://example.com/done${i}.pdf`,
+        title: `done${i}.pdf`,
+        requestedType: "pdf",
+        resolvedType: "pdf",
+        status: "ready",
+        downloadedBytes: 10,
+        totalBytes: 10,
+        createdAt: 1 + i,
+      });
+    }
+    const ids = sendToTvItems.get().items.map((x) => x.id);
+    expect(ids).toContain("stv-active");
+    expect(ids.length).toBe(3);
   });
 });

@@ -64,8 +64,10 @@ function ensureXferTimer() {
       }
       return;
     }
+    // On native Android/Fire TV, WebConnectServer's own idleScheduler tracks real LAN activity.
+    // Do not kill the live server from the JS tab timer when the user switches away from Transfer.
+    if (getNativeBridge()?.startWebConnect) return;
     if (s.idle <= 1) {
-      getNativeBridge()?.stopWebConnect?.();
       xfer.set({ server: false, serverUrl: "" });
       toast("Web Connect stopped after being idle");
       if (xferTimer !== null) {
@@ -101,6 +103,23 @@ function WebConnect() {
   const effectivePin = lp.pinEnabled ? lp.pin : "";
 
   useEffect(() => {
+    if (nativeBridge?.getWebConnectStatus) {
+      try {
+        const raw = nativeBridge.getWebConnectStatus();
+        const st = JSON.parse(raw) as { running?: boolean; url?: string };
+        if (typeof st.running === "boolean") {
+          xfer.set({ server: st.running, serverUrl: st.running ? st.url || "" : "" });
+        }
+      } catch {
+        /* ignore */
+      }
+    }
+    window.__onNativeServerStopped = (reason: string) => {
+      xfer.set({ server: false, serverUrl: "" });
+      if (reason === "idle") {
+        toast("Web Connect stopped after being idle");
+      }
+    };
     window.__onNativeUpload = (name: string, size: number, path?: string) => {
       const id = path
         ? findOrCreateNativeNode(path, name, size || 0, Date.now(), "downloads")
@@ -118,15 +137,16 @@ function WebConnect() {
     const onSendToTv = (ev: Event) => {
       const d = (ev as CustomEvent<{ id?: string; url?: string; resolvedType?: string; title?: string; fileId?: string }>).detail;
       if (!d?.title) return;
-      setUp((u) => [{ id: d.fileId || d.id || `stv-${Date.now()}`, name: `${d.title} (${d.resolvedType || "link"})`, size: 0, source: "extension" }, ...u]);
+      setUp((u) => [{ id: d.fileId || d.id || `stv-${Date.now()}`, name: d.title!, size: 0, source: d.resolvedType || "link" }, ...u]);
       xfer.set({ idle: xfer.get().autoStop });
     };
     window.addEventListener("omnivault-send-to-tv", onSendToTv);
     return () => {
+      delete window.__onNativeServerStopped;
       delete window.__onNativeUpload;
       window.removeEventListener("omnivault-send-to-tv", onSendToTv);
     };
-  }, []);
+  }, [nativeBridge]);
 
   const openReceived = (item: ReceivedItem) => {
     const node = getNode(item.id);

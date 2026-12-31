@@ -86,7 +86,7 @@ flowchart LR
   subgraph TV["OmniVault TV (Fire TV / Android TV)"]
     WCS["WebConnectServer.java\n(Pure-Java HTTP + CORS + PIN)"]
     ROUTE{"Smart Auto-Router"}
-    MEDIA["Media Player\n(.mp4 · .mkv · .m3u8 · .webm)"]
+    MEDIA["Media Player\n(Auto: toast · Play: instant)"]
     PDF["PDF Cache + Intent\n(Built-in / FireTV-PDF-Viewer)"]
     APK["Multi-Thread Downloader\n→ Package Installer Intent"]
     DL["Downloader Queue\n(4-Thread HTTP Range)"]
@@ -192,7 +192,7 @@ Zero mock parsers or remote APIs — all heavy lifting happens locally in TypeSc
 
 ## Quick Start
 
-### Option 1 — Download the Release (`OmniVault.apk`)
+### Option 1 — Download the Release (`OmniVault-TV.apk`)
 
 Grab the latest pre-built APK from **[Releases → Latest](https://github.com/IamSRC12/omnivault-tv/releases/latest)**.
 
@@ -200,7 +200,7 @@ Grab the latest pre-built APK from **[Releases → Latest](https://github.com/Ia
 
 ```bash
 adb connect <YOUR_TV_IP>:5555
-adb install -r OmniVault.apk
+adb install -r OmniVault-TV.apk
 ```
 
 Launch **OmniVault** from your TV app drawer (declared with both `LEANBACK_LAUNCHER` and `LAUNCHER` intents; `touchscreen`, `wifi`, and `leanback` are marked optional so it installs cleanly on Fire TV Stick, Android TV, Ethernet-only boxes, phones, and emulators).

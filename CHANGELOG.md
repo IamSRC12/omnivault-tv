@@ -24,6 +24,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and 
 ### Changed
 - Merged Dependabot PRs #9 (`com.android.application` 8.9.0 → 8.13.2) and #10 (npm minor-and-patch group, 12 updates).
 
+### Fixed
+- Hardened `WebConnectServer.java`: bounded thread pool (`503` on saturation), exponential PIN brute-force backoff (`429 Too Many Requests`), `Content-Type: application/json` enforcement on `/api/send-to-tv`, `Transfer-Encoding: chunked` support, Private Network Access preflight header, strict URL whitespace rejection, JSON `null`-safe parsing, last-segment URL classification matching TypeScript, and `sanitizeFilename(..., urlDecode=false)` + `resolveDownloadFilename()` preserving file extensions and literal `+`/`%` in titles.
+- Fixed `MainActivity.java`: preserved LAN pairing PIN across OAuth/Cloud Guide/Cloud Stream helper calls via `SharedPreferences` + `startPreservingPin()`, suppressed auto-launch intents while `AppLock` is active, required HTTP `206` + valid `Content-Range` in multi-threaded downloads (falling back to single-stream on `200` to prevent silent corruption), moved `workers.shutdownNow()` into `finally`, added manual cross-protocol (`http` ↔ `https`) redirect following with loopback SSRF protection, added 2 GB download limit & free-space check, and emitted `onServerStopped` to JS.
+- Fixed `OmniFileProvider.java`: allowed `getCacheDir()` for fallback PDF handoff and properly encoded `#`/`?`/`%` in `content://` URIs via `Uri.Builder`.
+- Fixed TV UI & state bugs: random persisted default pairing PIN, buffered out-of-order native progress updates, preserved `fileId` on partial patches, prevented active downloads from being evicted by the toast cap, stopped off-tab JS idle timer from killing live native servers, fixed clean filenames in Transfer's Received Files list, avoided ghost `0 B` video nodes in Downloads, and restored D-pad focus when Send-to-TV toasts auto-dismiss or close with Back/Escape.
+- Fixed MV3 extension bugs: added `https://*/*` host permission & preserved `https://` addresses, rejected non-JSON HTML `200 OK` responses on both `/api/ping` and `/api/send-to-tv`, added `pingSeq` race guard, amber warning when TV requires a PIN not yet saved, serialized `appendHistory()`, guarded badge reset timer, preserved `urlInput` on Resend, and handled IPv6 default nicknames.
+- Fixed CI/Release workflows: added Android Java/aapt2/d8 compile check job to `ci.yml`, wired release signing keystore secrets into `release.yml` (failing loudly on tagged releases if missing), and cached `browser-extension/package-lock.json`.
+
 ## [7.6] - 2026-12-28
 
 ### Fixed

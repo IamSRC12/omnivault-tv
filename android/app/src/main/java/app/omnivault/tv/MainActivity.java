@@ -121,6 +121,7 @@ public class MainActivity extends Activity {
     private long lastRootBackMs = 0L;
     private final Handler centerHandler = new Handler(Looper.getMainLooper());
     private volatile boolean nativeEnterPassthrough = false;
+    private volatile boolean appLocked = false;
     private boolean centerDownActive = false;
     private boolean centerLongFired = false;
     private final Runnable centerLongPressRunnable = () -> {
@@ -222,8 +223,21 @@ public class MainActivity extends Activity {
             @Override
             public void onServerStopped(String reason) {
                 Log.i(TAG, "WebConnectServer stopped: " + reason);
+                runOnUiThread(() -> {
+                    if (webView != null) {
+                        webView.evaluateJavascript(
+                                "window.__onNativeServerStopped && window.__onNativeServerStopped("
+                                        + JSONObject.quote(reason != null ? reason : "manual") + ");",
+                                null
+                        );
+                    }
+                });
             }
         });
+        String savedLanPin = getSharedPreferences("ov_lan_pairing", MODE_PRIVATE).getString("pin", "");
+        if (!savedLanPin.isEmpty()) {
+            webConnectServer.setPin(savedLanPin);
+        }
 
         rootLayout = new FrameLayout(this);
         rootLayout.setBackgroundColor(OBSIDIAN_BG);
@@ -927,9 +941,16 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void setWebConnectPin(String pin) {
+            String safe = pin != null ? pin.trim() : "";
+            getSharedPreferences("ov_lan_pairing", MODE_PRIVATE).edit().putString("pin", safe).apply();
             if (webConnectServer != null) {
-                webConnectServer.setPin(pin);
+                webConnectServer.setPin(safe);
             }
+        }
+
+        @JavascriptInterface
+        public void setAppLocked(boolean locked) {
+            appLocked = locked;
         }
 
         @JavascriptInterface
@@ -1038,7 +1059,7 @@ public class MainActivity extends Activity {
         public int getOAuthLoopbackPort() {
             if (webConnectServer == null) return 8088;
             if (!webConnectServer.isRunning()) {
-                webConnectServer.start("", 8088, 900);
+                webConnectServer.startPreservingPin(8088, 900);
             }
             int p = webConnectServer.getPort();
             return p > 0 ? p : 8088;
@@ -1048,7 +1069,7 @@ public class MainActivity extends Activity {
         public String getCloudGuideUrl(String provider) {
             if (webConnectServer == null) return "";
             if (!webConnectServer.isRunning()) {
-                webConnectServer.start("", 8088, 900); // auto-stops after 15 min idle
+                webConnectServer.startPreservingPin(8088, 900); // auto-stops after 15 min idle
             }
             String ip = WebConnectServer.detectLocalIpAddress();
             int port = webConnectServer.getPort();
@@ -1319,7 +1340,7 @@ public class MainActivity extends Activity {
         public String registerCloudStream(String upstreamUrl, String authHeader) {
             if (webConnectServer == null) return "";
             if (!webConnectServer.isRunning()) {
-                webConnectServer.start("", 8088, 600);
+                webConnectServer.startPreservingPin(8088, 600);
             }
             return webConnectServer.registerCloudStream(upstreamUrl, authHeader);
         }
@@ -1857,7 +1878,7 @@ public class MainActivity extends Activity {
         if (url == null) return;
         // Ensure loopback server is listening on 127.0.0.1:8088 for the OAuth callback
         if (webConnectServer != null && !webConnectServer.isRunning()) {
-            webConnectServer.start("", 8088, 600);
+            webConnectServer.startPreservingPin(8088, 600);
         }
         String lower = url.toLowerCase(Locale.US);
         boolean isMicrosoft = lower.contains("login.microsoftonline.com") || lower.contains("login.live.com");
@@ -1952,6 +1973,56 @@ public class MainActivity extends Activity {
         });
     }
 
+    private static final long MAX_DOWNLOAD_BYTES = 2L * 1024L * 1024L * 1024L;
+    private static final int MAX_REDIRECT_HOPS = 5;
+
+    private static final class RangeNotSupportedException extends IOException {
+        RangeNotSupportedException(String msg) { super(msg); }
+    }
+
+    private static boolean isLoopbackHost(String host) {
+        if (host == null) return true;
+        String h = host.toLowerCase(Locale.US);
+        if ("localhost".equals(h) || "::1".equals(h) || "[::1]".equals(h) || "0.0.0.0".equals(h)) {
+            return true;
+        }
+        return h.startsWith("127.");
+    }
+
+    private HttpURLConnection openFollowedConnection(String urlStr, String method, String rangeHeader) throws IOException {
+        String current = urlStr;
+        for (int hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+            URL u = new URL(current);
+            String proto = u.getProtocol().toLowerCase(Locale.US);
+            if (!"http".equals(proto) && !"https".equals(proto)) {
+                throw new IOException("Blocked redirect to unsupported scheme: " + proto);
+            }
+            if (hop > 0 && isLoopbackHost(u.getHost())) {
+                throw new IOException("Blocked redirect to loopback host");
+            }
+            HttpURLConnection conn = (HttpURLConnection) u.openConnection();
+            conn.setRequestMethod(method);
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(15000);
+            conn.setReadTimeout(30000);
+            if (rangeHeader != null && !rangeHeader.isEmpty()) {
+                conn.setRequestProperty("Range", rangeHeader);
+            }
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null || loc.trim().isEmpty()) {
+                    throw new IOException("Redirect without Location header");
+                }
+                current = new URL(u, loc.trim()).toString();
+                continue;
+            }
+            return conn;
+        }
+        throw new IOException("Too many redirects");
+    }
+
     private void downloadSendToTvAsync(final String id, final String urlStr, final String title, final String resolvedType) {
         ioPool.execute(() -> {
             emitSendToTvProgress(id, "downloading", 0L, 0L, null, null);
@@ -1977,29 +2048,16 @@ public class MainActivity extends Activity {
                         dir.mkdirs();
                 }
 
-                String fileName = WebConnectServer.sanitizeFilename(title);
-                if (fileName.isEmpty()) {
-                    fileName = WebConnectServer.sanitizeFilename(WebConnectServer.deriveTitleFromUrl(urlStr, ""));
-                }
-                if ("pdf".equals(resolvedType) && !fileName.toLowerCase(Locale.US).endsWith(".pdf")) {
-                    fileName += ".pdf";
-                } else if ("apk".equals(resolvedType) && !fileName.toLowerCase(Locale.US).matches(".*\\.(apk|apks|xapk)$")) {
-                    fileName += ".apk";
-                }
-                if (fileName.isEmpty()) fileName = "sent-" + System.currentTimeMillis() + ".bin";
+                String fileName = WebConnectServer.resolveDownloadFilename(urlStr, title, resolvedType);
                 dest = WebConnectServer.allocateUniqueFile(dir, fileName);
 
-                // Probe HEAD for content length and HTTP Range support
+                // Probe HEAD for content length and HTTP Range support (handles http <-> https redirects)
                 long totalLen = -1L;
                 boolean supportsRange = false;
                 String finalUrl = urlStr;
                 HttpURLConnection head = null;
                 try {
-                    head = (HttpURLConnection) new URL(urlStr).openConnection();
-                    head.setRequestMethod("HEAD");
-                    head.setInstanceFollowRedirects(true);
-                    head.setConnectTimeout(10000);
-                    head.setReadTimeout(10000);
+                    head = openFollowedConnection(urlStr, "HEAD", null);
                     int hc = head.getResponseCode();
                     if (hc >= 200 && hc < 300) {
                         totalLen = head.getContentLengthLong();
@@ -2012,9 +2070,30 @@ public class MainActivity extends Activity {
                     if (head != null) head.disconnect();
                 }
 
+                if (totalLen > MAX_DOWNLOAD_BYTES) {
+                    throw new IOException("File exceeds 2 GB download limit");
+                }
+                if (totalLen > 0) {
+                    try {
+                        StatFs sf = new StatFs(dir.getAbsolutePath());
+                        long freeBytes = sf.getAvailableBytes();
+                        if (freeBytes > 0 && totalLen > freeBytes - (16L * 1024L * 1024L)) {
+                            throw new IOException("Not enough free storage space on TV");
+                        }
+                    } catch (IOException ioe) {
+                        throw ioe;
+                    } catch (Exception ignored) {
+                    }
+                }
+
                 long downloaded;
                 if (supportsRange && totalLen >= 2L * 1024L * 1024L) {
-                    downloaded = downloadMultiThreaded(id, finalUrl, dest, totalLen, 4);
+                    try {
+                        downloaded = downloadMultiThreaded(id, finalUrl, dest, totalLen, 4);
+                    } catch (RangeNotSupportedException fallback) {
+                        Log.i(TAG, "Server ignored Range header; falling back to single-stream download");
+                        downloaded = downloadSingleStream(id, finalUrl, dest, totalLen);
+                    }
                 } else {
                     downloaded = downloadSingleStream(id, finalUrl, dest, totalLen);
                 }
@@ -2027,6 +2106,7 @@ public class MainActivity extends Activity {
                 emitSendToTvProgress(id, "ready", finalSize, Math.max(finalSize, totalLen), absPath, null);
 
                 runOnUiThread(() -> {
+                    if (appLocked) return;
                     if ("apk".equals(resolvedType)) {
                         Intent i = new Intent(Intent.ACTION_VIEW);
                         i.setDataAndType(OmniFileProvider.uriForFile(new File(absPath)), "application/vnd.android.package-archive");
@@ -2051,24 +2131,28 @@ public class MainActivity extends Activity {
     }
 
     private long downloadSingleStream(String id, String urlStr, File dest, long knownTotal) throws Exception {
-        HttpURLConnection conn = (HttpURLConnection) new URL(urlStr).openConnection();
-        conn.setInstanceFollowRedirects(true);
-        conn.setConnectTimeout(15000);
-        conn.setReadTimeout(30000);
+        HttpURLConnection conn = openFollowedConnection(urlStr, "GET", null);
         int code = conn.getResponseCode();
         if (code < 200 || code >= 300) {
             conn.disconnect();
             throw new IOException("HTTP " + code);
         }
         long total = conn.getContentLengthLong() > 0 ? conn.getContentLengthLong() : knownTotal;
+        if (total > MAX_DOWNLOAD_BYTES) {
+            conn.disconnect();
+            throw new IOException("File exceeds 2 GB download limit");
+        }
         long done = 0L;
         long lastEmit = 0L;
         byte[] buf = new byte[65536];
         try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(dest)) {
             int n;
             while ((n = is.read(buf)) > 0) {
-                fos.write(buf, 0, n);
                 done += n;
+                if (done > MAX_DOWNLOAD_BYTES) {
+                    throw new IOException("File exceeds 2 GB download limit");
+                }
+                fos.write(buf, 0, n);
                 long now = System.currentTimeMillis();
                 if (now - lastEmit > 250L) {
                     lastEmit = now;
@@ -2090,56 +2174,62 @@ public class MainActivity extends Activity {
         final java.util.concurrent.atomic.AtomicLong lastEmitAtomic = new java.util.concurrent.atomic.AtomicLong(0L);
         final java.util.concurrent.atomic.AtomicReference<Exception> errRef = new java.util.concurrent.atomic.AtomicReference<>(null);
         ExecutorService workers = Executors.newFixedThreadPool(threads);
-        long chunkSize = (totalLen + threads - 1) / threads;
-        java.util.List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
-        for (int i = 0; i < threads; i++) {
-            final long start = i * chunkSize;
-            final long end = Math.min(totalLen - 1, start + chunkSize - 1);
-            if (start > end) break;
-            futures.add(workers.submit(() -> {
-                HttpURLConnection conn = null;
-                try (RandomAccessFile part = new RandomAccessFile(dest, "rw")) {
-                    part.seek(start);
-                    conn = (HttpURLConnection) new URL(urlStr).openConnection();
-                    conn.setInstanceFollowRedirects(true);
-                    conn.setConnectTimeout(15000);
-                    conn.setReadTimeout(30000);
-                    conn.setRequestProperty("Range", "bytes=" + start + "-" + end);
-                    int code = conn.getResponseCode();
-                    if (code != 206 && code != 200) {
-                        throw new IOException("HTTP " + code + " on range " + start + "-" + end);
-                    }
-                    try (InputStream is = conn.getInputStream()) {
-                        byte[] buf = new byte[65536];
-                        long remaining = end - start + 1;
-                        while (remaining > 0 && errRef.get() == null) {
-                            int n = is.read(buf, 0, (int) Math.min(buf.length, remaining));
-                            if (n < 0) break;
-                            part.write(buf, 0, n);
-                            remaining -= n;
-                            long done = doneAtomic.addAndGet(n);
-                            long now = System.currentTimeMillis();
-                            long prev = lastEmitAtomic.get();
-                            if (now - prev > 250L && lastEmitAtomic.compareAndSet(prev, now)) {
-                                emitSendToTvProgress(id, "downloading", done, totalLen, null, null);
+        try {
+            long chunkSize = (totalLen + threads - 1) / threads;
+            java.util.List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+            for (int i = 0; i < threads; i++) {
+                final long start = i * chunkSize;
+                final long end = Math.min(totalLen - 1, start + chunkSize - 1);
+                if (start > end) break;
+                futures.add(workers.submit(() -> {
+                    HttpURLConnection conn = null;
+                    try (RandomAccessFile part = new RandomAccessFile(dest, "rw")) {
+                        part.seek(start);
+                        conn = openFollowedConnection(urlStr, "GET", "bytes=" + start + "-" + end);
+                        int code = conn.getResponseCode();
+                        if (code == 200) {
+                            throw new RangeNotSupportedException("Server returned 200 instead of 206");
+                        }
+                        if (code != 206) {
+                            throw new IOException("HTTP " + code + " on range " + start + "-" + end);
+                        }
+                        String contentRange = conn.getHeaderField("Content-Range");
+                        if (contentRange == null || !contentRange.toLowerCase(Locale.US).startsWith("bytes " + start + "-")) {
+                            throw new RangeNotSupportedException("Unexpected Content-Range: " + contentRange);
+                        }
+                        try (InputStream is = conn.getInputStream()) {
+                            byte[] buf = new byte[65536];
+                            long remaining = end - start + 1;
+                            while (remaining > 0 && errRef.get() == null) {
+                                int n = is.read(buf, 0, (int) Math.min(buf.length, remaining));
+                                if (n < 0) break;
+                                part.write(buf, 0, n);
+                                remaining -= n;
+                                long done = doneAtomic.addAndGet(n);
+                                long now = System.currentTimeMillis();
+                                long prev = lastEmitAtomic.get();
+                                if (now - prev > 250L && lastEmitAtomic.compareAndSet(prev, now)) {
+                                    emitSendToTvProgress(id, "downloading", done, totalLen, null, null);
+                                }
                             }
                         }
+                    } catch (Exception e) {
+                        errRef.compareAndSet(null, e);
+                    } finally {
+                        if (conn != null) conn.disconnect();
                     }
-                } catch (Exception e) {
-                    errRef.compareAndSet(null, e);
-                } finally {
-                    if (conn != null) conn.disconnect();
-                }
-            }));
+                }));
+            }
+            for (java.util.concurrent.Future<?> f : futures) {
+                f.get();
+            }
+            if (errRef.get() != null) {
+                throw errRef.get();
+            }
+            return doneAtomic.get();
+        } finally {
+            workers.shutdownNow();
         }
-        for (java.util.concurrent.Future<?> f : futures) {
-            f.get();
-        }
-        workers.shutdownNow();
-        if (errRef.get() != null) {
-            throw errRef.get();
-        }
-        return doneAtomic.get();
     }
 
     static void notifyNativeUpload(final String filename, final long size, final String path) {

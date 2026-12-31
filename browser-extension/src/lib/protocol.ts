@@ -179,7 +179,7 @@ export function parsePingResponse(data: unknown): PingResponse | null {
     ok: true,
     name: typeof d.name === "string" && d.name.trim() ? d.name.trim() : "OmniVault TV",
     device: typeof d.device === "string" && d.device.trim() ? d.device.trim() : "OmniVault TV",
-    version: typeof d.version === "string" && d.version.trim() ? d.version.trim() : "7.6",
+    version: typeof d.version === "string" && d.version.trim() ? d.version.trim() : "3.0.0",
     ip: typeof d.ip === "string" ? d.ip : undefined,
     port: typeof d.port === "number" ? d.port : undefined,
     pinRequired: Boolean(d.pinRequired),
@@ -187,6 +187,9 @@ export function parsePingResponse(data: unknown): PingResponse | null {
 }
 
 export function friendlyFetchError(err: unknown, httpStatus?: number, serverMsg?: string): string {
+  if (httpStatus === 429) {
+    return serverMsg || "Too many failed PIN attempts — wait a moment before retrying.";
+  }
   if (httpStatus === 403) {
     return serverMsg && /pin/i.test(serverMsg)
       ? "PIN mismatch — check the 4-digit pairing PIN on your TV."
@@ -231,7 +234,12 @@ export async function pingTv(
     if (!res.ok) {
       return { ok: false, error: friendlyFetchError(null, res.status) };
     }
-    const raw = (await res.json()) as unknown;
+    let raw: unknown;
+    try {
+      raw = (await res.json()) as unknown;
+    } catch {
+      return { ok: false, error: "Device responded, but does not look like OmniVault TV." };
+    }
     const info = parsePingResponse(raw);
     if (!info) {
       return { ok: false, error: "Device responded, but does not look like OmniVault TV." };
@@ -295,15 +303,18 @@ export async function sendToTv(
       signal: ac.signal,
     });
 
-    let data: Record<string, unknown> = {};
+    let data: Record<string, unknown> | null = null;
     try {
-      data = (await res.json()) as Record<string, unknown>;
+      const parsed = (await res.json()) as unknown;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        data = parsed as Record<string, unknown>;
+      }
     } catch {
-      /* ignore non-json error bodies */
+      /* handled below */
     }
 
-    if (!res.ok || data.ok === false) {
-      const serverMsg = typeof data.error === "string" ? data.error : undefined;
+    if (!res.ok) {
+      const serverMsg = data && typeof data.error === "string" ? data.error : undefined;
       return {
         ok: false,
         url: checked.value.url,
@@ -312,6 +323,19 @@ export async function sendToTv(
         title: checked.value.title,
         httpStatus: res.status,
         error: friendlyFetchError(null, res.status, serverMsg),
+      };
+    }
+
+    if (!data || data.ok !== true) {
+      const serverMsg = data && typeof data.error === "string" ? data.error : undefined;
+      return {
+        ok: false,
+        url: checked.value.url,
+        type: checked.value.type,
+        resolvedType: checked.value.resolvedType,
+        title: checked.value.title,
+        httpStatus: res.status,
+        error: serverMsg || "Device responded, but does not look like OmniVault TV.",
       };
     }
 

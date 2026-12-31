@@ -46,11 +46,16 @@ chrome.runtime.onStartup.addListener(() => {
   setupMenus();
 });
 
+let badgeGen = 0;
+
 function setBadge(text: string, color: string): void {
+  const gen = ++badgeGen;
   void chrome.action.setBadgeBackgroundColor({ color });
   void chrome.action.setBadgeText({ text });
   setTimeout(() => {
-    void chrome.action.setBadgeText({ text: "" });
+    if (badgeGen === gen) {
+      void chrome.action.setBadgeText({ text: "" });
+    }
   }, 3000);
 }
 
@@ -68,7 +73,8 @@ chrome.contextMenus.onClicked.addListener((info, tab) => {
   const url = info.linkUrl || info.srcUrl || info.pageUrl || tab?.url || "";
   if (!url) return;
 
-  const title = info.selectionText?.trim() || (info.linkUrl ? deriveTitleFromUrl(info.linkUrl) : tab?.title || deriveTitleFromUrl(url));
+  const title = info.selectionText?.trim()
+    || ((info.linkUrl || info.srcUrl) ? deriveTitleFromUrl(url) : tab?.title || deriveTitleFromUrl(url));
 
   void (async () => {
     const state = await loadState();

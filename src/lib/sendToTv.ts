@@ -149,10 +149,17 @@ export interface LanPairingState {
 }
 
 const initialPairing = load<Partial<LanPairingState>>("ov.lanPairing", {});
+const resolvedInitialPin =
+  typeof initialPairing.pin === "string" && isValidPin(initialPairing.pin)
+    ? initialPairing.pin
+    : genPairingPin();
 export const lanPairing = createStore<LanPairingState>({
   pinEnabled: typeof initialPairing.pinEnabled === "boolean" ? initialPairing.pinEnabled : true,
-  pin: typeof initialPairing.pin === "string" && isValidPin(initialPairing.pin) ? initialPairing.pin : "4821",
+  pin: resolvedInitialPin,
 });
+if (typeof initialPairing.pin !== "string" || !isValidPin(initialPairing.pin)) {
+  save("ov.lanPairing", lanPairing.get());
+}
 
 lanPairing.subscribe(() => {
   save("ov.lanPairing", lanPairing.get());
@@ -192,26 +199,72 @@ export function regenerateLanPin(): string {
 }
 
 /* ---------- Active Send-to-TV toast overlay state ---------- */
+const MAX_VISIBLE_TOASTS = 3;
 export const sendToTvItems = createStore<{ items: SendToTvToastItem[] }>({ items: [] });
+const pendingProgress = new Map<string, Partial<SendToTvToastItem>>();
+
+function definedEntries(patch: Partial<SendToTvToastItem>): Partial<SendToTvToastItem> {
+  const clean: Partial<SendToTvToastItem> = {};
+  for (const [k, v] of Object.entries(patch)) {
+    if (v !== undefined) {
+      (clean as Record<string, unknown>)[k] = v;
+    }
+  }
+  return clean;
+}
+
+function capToastList(list: SendToTvToastItem[]): SendToTvToastItem[] {
+  if (list.length <= MAX_VISIBLE_TOASTS) return list;
+  const result = [...list];
+  while (result.length > MAX_VISIBLE_TOASTS) {
+    // Evict oldest finished/error toast first so active downloads are never silently dropped
+    let dropIdx = -1;
+    for (let i = result.length - 1; i >= 0; i--) {
+      if (result[i].status !== "downloading") {
+        dropIdx = i;
+        break;
+      }
+    }
+    if (dropIdx < 0) dropIdx = result.length - 1;
+    result.splice(dropIdx, 1);
+  }
+  return result;
+}
 
 export function upsertSendToTvItem(item: SendToTvToastItem): void {
+  const buffered = pendingProgress.get(item.id);
+  if (buffered) pendingProgress.delete(item.id);
+  const merged = buffered ? { ...item, ...buffered } : item;
+
   sendToTvItems.set((s) => {
-    const idx = s.items.findIndex((x) => x.id === item.id);
+    const idx = s.items.findIndex((x) => x.id === merged.id);
     if (idx >= 0) {
       const copy = [...s.items];
-      copy[idx] = { ...copy[idx], ...item };
+      copy[idx] = { ...copy[idx], ...definedEntries(merged) };
       return { items: copy };
     }
-    return { items: [item, ...s.items].slice(0, 3) };
+    return { items: capToastList([merged, ...s.items]) };
   });
 }
 
 export function patchSendToTvItem(id: string, patch: Partial<SendToTvToastItem>): void {
+  const clean = definedEntries(patch);
+  const exists = sendToTvItems.get().items.some((x) => x.id === id);
+  if (!exists) {
+    const prev = pendingProgress.get(id) ?? {};
+    pendingProgress.set(id, { ...prev, ...clean });
+    if (pendingProgress.size > 32) {
+      const oldestKey = pendingProgress.keys().next().value;
+      if (oldestKey) pendingProgress.delete(oldestKey);
+    }
+    return;
+  }
   sendToTvItems.set((s) => ({
-    items: s.items.map((x) => (x.id === id ? { ...x, ...patch } : x)),
+    items: s.items.map((x) => (x.id === id ? { ...x, ...clean } : x)),
   }));
 }
 
 export function dismissSendToTvItem(id: string): void {
+  pendingProgress.delete(id);
   sendToTvItems.set((s) => ({ items: s.items.filter((x) => x.id !== id) }));
 }

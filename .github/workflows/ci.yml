@@ -91,3 +91,47 @@ jobs:
           test -f dist/background.js
           test -f dist/popup.html
           test -f dist/icons/icon128.png
+
+  android:
+    name: Android Java Compile Check
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Compile resources, Java sources, and dex
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          BT="$(ls -d "$SDK/build-tools"/35.* 2>/dev/null | sort -V | tail -n1)"
+          if [ -z "$BT" ]; then
+            BT="$(ls -d "$SDK/build-tools"/* | sort -V | tail -n1)"
+          fi
+          PLATFORM="$(ls -d "$SDK/platforms"/android-35 2>/dev/null || ls -d "$SDK/platforms"/android-* | sort -V | tail -n1)"
+          ANDROID_JAR="$PLATFORM/android.jar"
+
+          rm -rf android/app/build/ci-check
+          mkdir -p android/app/build/ci-check/{res_compiled,gen,classes,dex}
+
+          "$BT/aapt2" compile --dir android/app/src/main/res -o android/app/build/ci-check/res_compiled/resources.zip
+          "$BT/aapt2" link \
+            -o android/app/build/ci-check/base.apk \
+            -I "$ANDROID_JAR" \
+            --manifest android/app/src/main/AndroidManifest.xml \
+            --java android/app/build/ci-check/gen \
+            --auto-add-overlay \
+            --min-sdk-version 21 \
+            --target-sdk-version 35 \
+            android/app/build/ci-check/res_compiled/resources.zip
+
+          find android/app/src/main/java android/app/build/ci-check/gen -name '*.java' > android/app/build/ci-check/sources.txt
+          javac --release 11 -encoding UTF-8 -Xlint:unchecked -classpath "$ANDROID_JAR" -d android/app/build/ci-check/classes @android/app/build/ci-check/sources.txt
+          "$BT/d8" --min-api 21 --lib "$ANDROID_JAR" --output android/app/build/ci-check/dex $(find android/app/build/ci-check/classes -name '*.class')
+          test -f android/app/build/ci-check/dex/classes.dex

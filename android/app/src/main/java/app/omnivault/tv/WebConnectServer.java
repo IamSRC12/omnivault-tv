@@ -21,6 +21,7 @@ import java.net.InetSocketAddress;
 import java.net.NetworkInterface;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URI;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
@@ -30,10 +31,12 @@ import java.util.Enumeration;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
@@ -47,9 +50,19 @@ public class WebConnectServer {
     private static final String TAG = "OmniVaultWebConnect";
     private static final int DEFAULT_PORT = 8088;
     private static final int MAX_HEADER_BYTES = 64 * 1024;
+    private static final int MAX_JSON_BODY_BYTES = 64 * 1024;
     private static final long MAX_UPLOAD_BYTES = 2L * 1024L * 1024L * 1024L;
     private static final long MAX_MULTIPART_BYTES = 64L * 1024L * 1024L;
     private static final int IO_BUFFER_SIZE = 64 * 1024;
+    private static final int MAX_CLIENT_THREADS = 16;
+    private static final int MAX_PIN_FAILS_BEFORE_BACKOFF = 3;
+    private static final long PIN_BACKOFF_BASE_MS = 5000L;
+    private static final long PIN_BACKOFF_MAX_MS = 300000L;
+
+    private static final class PinAttemptState {
+        int fails;
+        long lockUntilMs;
+    }
 
     public interface Callback {
         void onFileUploaded(String filename, long size, String absolutePath);
@@ -73,6 +86,7 @@ public class WebConnectServer {
     private volatile int activePort = DEFAULT_PORT;
     private volatile long idleTimeoutMs = 0L;
     private final ConcurrentHashMap<String, String[]> streamRegistry = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, PinAttemptState> pinAttempts = new ConcurrentHashMap<>();
 
     public String registerCloudStream(String upstreamUrl, String authHeader) {
         String id = Long.toHexString(System.nanoTime());
@@ -120,13 +134,19 @@ public class WebConnectServer {
             this.running.set(true);
             this.lastActivityMs.set(System.currentTimeMillis());
 
-            this.clientPool = Executors.newCachedThreadPool();
+            this.clientPool = new ThreadPoolExecutor(
+                    2,
+                    MAX_CLIENT_THREADS,
+                    60L,
+                    TimeUnit.SECONDS,
+                    new ArrayBlockingQueue<>(32)
+            );
             this.acceptThread = new Thread(this::acceptLoop, "ov-webconnect-accept");
             this.acceptThread.setDaemon(true);
             this.acceptThread.start();
 
             if (this.idleTimeoutMs > 0L) {
-                this.idleScheduler = Executors.newSingleThreadScheduledExecutor();
+                this.idleScheduler = java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
                 this.idleScheduler.scheduleAtFixedRate(() -> {
                     if (!running.get()) return;
                     long elapsed = System.currentTimeMillis() - lastActivityMs.get();
@@ -146,6 +166,10 @@ public class WebConnectServer {
             stopInternal("error", false);
             return "";
         }
+    }
+
+    public synchronized String startPreservingPin(int port, int idleSec) {
+        return start(this.activePin, port, idleSec);
     }
 
     public synchronized void stop() {
@@ -193,15 +217,16 @@ public class WebConnectServer {
 
     public void setPin(String pin) {
         this.activePin = pin != null ? pin.trim() : "";
+        this.pinAttempts.clear();
     }
 
     public String getAppVersion() {
         try {
             String v = appContext.getPackageManager()
                     .getPackageInfo(appContext.getPackageName(), 0).versionName;
-            return (v != null && !v.isEmpty()) ? v : "7.6";
+            return (v != null && !v.isEmpty()) ? v : "3.0.0";
         } catch (Exception e) {
-            return "7.6";
+            return "3.0.0";
         }
     }
 
@@ -236,7 +261,16 @@ public class WebConnectServer {
                 socket.setSoTimeout(30000);
                 ExecutorService pool = this.clientPool;
                 if (pool != null && !pool.isShutdown()) {
-                    pool.execute(() -> handleClient(socket));
+                    try {
+                        pool.execute(() -> handleClient(socket));
+                    } catch (RejectedExecutionException rex) {
+                        try (OutputStream out = socket.getOutputStream()) {
+                            sendJson(out, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"Server busy\"}", false);
+                        } catch (IOException ignored) {
+                        } finally {
+                            socket.close();
+                        }
+                    }
                 } else {
                     socket.close();
                 }
@@ -289,7 +323,7 @@ public class WebConnectServer {
             Map<String, String> queryParams = parseQuery(query);
 
             if ("OPTIONS".equals(method)) {
-                sendResponse(out, 204, "No Content", "text/plain; charset=utf-8", new byte[0]);
+                sendPreflightResponse(out, headers);
                 return;
             }
 
@@ -335,9 +369,16 @@ public class WebConnectServer {
             }
 
             if ("GET".equals(method) && "/verify-pin".equals(path)) {
+                String remoteKey = remoteIpKey(s.getInetAddress());
+                long retrySec = pinLockoutRetrySeconds(remoteKey);
+                if (retrySec > 0) {
+                    sendTooManyPinAttempts(out, retrySec);
+                    return;
+                }
                 String candidate = headers.get("x-pin");
                 if (candidate == null) candidate = queryParams.get("pin");
                 if (verifyPin(candidate)) {
+                    clearPinFailures(remoteKey);
                     touchActivity();
                     JSONObject json = new JSONObject();
                     json.put("ok", true);
@@ -345,7 +386,12 @@ public class WebConnectServer {
                     json.put("device", "OmniVault TV");
                     sendJson(out, 200, "OK", json.toString());
                 } else {
-                    sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"Incorrect PIN — check your TV screen\"}");
+                    long backoff = recordPinFailure(remoteKey);
+                    if (backoff > 0) {
+                        sendTooManyPinAttempts(out, backoff);
+                    } else {
+                        sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"Incorrect PIN — check your TV screen\"}");
+                    }
                 }
                 return;
             }
@@ -659,6 +705,52 @@ public class WebConnectServer {
         );
     }
 
+    private static String remoteIpKey(InetAddress addr) {
+        return addr != null && addr.getHostAddress() != null ? addr.getHostAddress() : "unknown";
+    }
+
+    private long pinLockoutRetrySeconds(String remoteKey) {
+        PinAttemptState st = pinAttempts.get(remoteKey);
+        if (st == null) return 0L;
+        long remainMs = st.lockUntilMs - System.currentTimeMillis();
+        return remainMs > 0 ? (long) Math.ceil(remainMs / 1000.0) : 0L;
+    }
+
+    private long recordPinFailure(String remoteKey) {
+        String expected = this.activePin;
+        if (expected == null || expected.isEmpty()) return 0L;
+        PinAttemptState st = pinAttempts.computeIfAbsent(remoteKey, k -> new PinAttemptState());
+        synchronized (st) {
+            st.fails++;
+            if (st.fails >= MAX_PIN_FAILS_BEFORE_BACKOFF) {
+                int exp = Math.min(st.fails - MAX_PIN_FAILS_BEFORE_BACKOFF, 6);
+                long delayMs = Math.min(PIN_BACKOFF_MAX_MS, PIN_BACKOFF_BASE_MS * (1L << exp));
+                st.lockUntilMs = System.currentTimeMillis() + delayMs;
+                return (long) Math.ceil(delayMs / 1000.0);
+            }
+            return 0L;
+        }
+    }
+
+    private void clearPinFailures(String remoteKey) {
+        pinAttempts.remove(remoteKey);
+    }
+
+    private void sendTooManyPinAttempts(OutputStream out, long retrySec) throws IOException {
+        String body = "{\"ok\":false,\"error\":\"Too many failed PIN attempts — wait " + retrySec + "s\"}";
+        byte[] bytes = body.getBytes(StandardCharsets.UTF_8);
+        StringBuilder sb = new StringBuilder();
+        sb.append("HTTP/1.1 429 Too Many Requests\r\n");
+        sb.append("Content-Type: application/json; charset=utf-8\r\n");
+        sb.append("Content-Length: ").append(bytes.length).append("\r\n");
+        sb.append("Retry-After: ").append(retrySec).append("\r\n");
+        sb.append("Cache-Control: no-store\r\n");
+        sb.append("Connection: close\r\n\r\n");
+        out.write(sb.toString().getBytes(StandardCharsets.ISO_8859_1));
+        out.write(bytes);
+        out.flush();
+    }
+
     private static byte[] readHeaderBytes(InputStream in) throws IOException {
         ByteArrayOutputStream baos = new ByteArrayOutputStream(512);
         int state = 0;
@@ -699,6 +791,74 @@ public class WebConnectServer {
             return trimmed;
         }
         return data;
+    }
+
+    private static byte[] readHttpBody(InputStream in, Map<String, String> headers, int maxBytes) throws IOException {
+        String te = headers.get("transfer-encoding");
+        if (te != null && te.toLowerCase(Locale.US).contains("chunked")) {
+            return readChunkedBytes(in, maxBytes);
+        }
+        long len = parseContentLength(headers.get("content-length"));
+        if (len <= 0 || len > maxBytes) {
+            throw new IllegalArgumentException("Invalid JSON payload size");
+        }
+        byte[] data = readExactBytes(in, len, maxBytes);
+        if (data.length != (int) len) {
+            throw new IOException("Incomplete request body");
+        }
+        return data;
+    }
+
+    private static byte[] readChunkedBytes(InputStream in, int maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream(256);
+        while (true) {
+            String sizeLine = readAsciiLine(in);
+            if (sizeLine == null) throw new IOException("Unexpected EOF in chunked body");
+            int semi = sizeLine.indexOf(';');
+            if (semi >= 0) sizeLine = sizeLine.substring(0, semi);
+            int chunkSize;
+            try {
+                chunkSize = Integer.parseInt(sizeLine.trim(), 16);
+            } catch (NumberFormatException e) {
+                throw new IOException("Invalid chunk size");
+            }
+            if (chunkSize < 0) throw new IOException("Negative chunk size");
+            if (chunkSize == 0) {
+                // Consume optional trailing headers until blank line
+                while (true) {
+                    String trailer = readAsciiLine(in);
+                    if (trailer == null || trailer.isEmpty()) break;
+                }
+                break;
+            }
+            if (out.size() + chunkSize > maxBytes) {
+                throw new IllegalArgumentException("Invalid JSON payload size");
+            }
+            byte[] chunk = readExactBytes(in, chunkSize, maxBytes);
+            if (chunk.length != chunkSize) throw new IOException("Truncated chunk");
+            out.write(chunk);
+            String crlf = readAsciiLine(in);
+            if (crlf == null) throw new IOException("Missing CRLF after chunk");
+        }
+        if (out.size() == 0) throw new IllegalArgumentException("Invalid JSON payload size");
+        return out.toByteArray();
+    }
+
+    private static String readAsciiLine(InputStream in) throws IOException {
+        ByteArrayOutputStream line = new ByteArrayOutputStream(32);
+        int prev = -1;
+        while (line.size() < 4096) {
+            int b = in.read();
+            if (b < 0) return line.size() == 0 ? null : new String(line.toByteArray(), StandardCharsets.ISO_8859_1);
+            if (b == '\n') {
+                byte[] arr = line.toByteArray();
+                int len = (prev == '\r' && arr.length > 0) ? arr.length - 1 : arr.length;
+                return new String(arr, 0, len, StandardCharsets.ISO_8859_1);
+            }
+            line.write(b);
+            prev = b;
+        }
+        throw new IOException("Line too long");
     }
 
     private static long parseContentLength(String val) {
@@ -788,11 +948,17 @@ public class WebConnectServer {
     }
 
     static String sanitizeFilename(String raw) {
+        return sanitizeFilename(raw, true);
+    }
+
+    static String sanitizeFilename(String raw, boolean urlDecode) {
         if (raw == null) return "";
         String decoded = raw;
-        try {
-            decoded = URLDecoder.decode(raw, "UTF-8");
-        } catch (Exception ignored) {
+        if (urlDecode) {
+            try {
+                decoded = URLDecoder.decode(raw, "UTF-8");
+            } catch (Exception ignored) {
+            }
         }
         decoded = decoded.replace('\\', '/');
         int slash = decoded.lastIndexOf('/');
@@ -850,18 +1016,45 @@ public class WebConnectServer {
     }
 
     private void sendJson(OutputStream out, int code, String status, String json) throws IOException {
-        sendResponse(out, code, status, "application/json; charset=utf-8", json.getBytes(StandardCharsets.UTF_8));
+        sendJson(out, code, status, json, false);
+    }
+
+    private void sendJson(OutputStream out, int code, String status, String json, boolean allowCors) throws IOException {
+        sendResponse(out, code, status, "application/json; charset=utf-8", json.getBytes(StandardCharsets.UTF_8), allowCors);
+    }
+
+    private void sendPreflightResponse(OutputStream out, Map<String, String> reqHeaders) throws IOException {
+        StringBuilder sb = new StringBuilder();
+        sb.append("HTTP/1.1 204 No Content\r\n");
+        sb.append("Content-Length: 0\r\n");
+        sb.append("Cache-Control: no-store\r\n");
+        sb.append("Access-Control-Allow-Origin: *\r\n");
+        sb.append("Access-Control-Allow-Headers: Content-Type, X-Filename, X-Pin\r\n");
+        sb.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+        String pna = reqHeaders.get("access-control-request-private-network");
+        if (pna != null && "true".equalsIgnoreCase(pna.trim())) {
+            sb.append("Access-Control-Allow-Private-Network: true\r\n");
+        }
+        sb.append("Connection: close\r\n\r\n");
+        out.write(sb.toString().getBytes(StandardCharsets.ISO_8859_1));
+        out.flush();
     }
 
     private void sendResponse(OutputStream out, int code, String status, String contentType, byte[] body) throws IOException {
+        sendResponse(out, code, status, contentType, body, false);
+    }
+
+    private void sendResponse(OutputStream out, int code, String status, String contentType, byte[] body, boolean allowCors) throws IOException {
         StringBuilder sb = new StringBuilder();
         sb.append("HTTP/1.1 ").append(code).append(' ').append(status).append("\r\n");
         sb.append("Content-Type: ").append(contentType).append("\r\n");
         sb.append("Content-Length: ").append(body.length).append("\r\n");
         sb.append("Cache-Control: no-store\r\n");
-        sb.append("Access-Control-Allow-Origin: *\r\n");
-        sb.append("Access-Control-Allow-Headers: Content-Type, X-Filename, X-Pin\r\n");
-        sb.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+        if (allowCors) {
+            sb.append("Access-Control-Allow-Origin: *\r\n");
+            sb.append("Access-Control-Allow-Headers: Content-Type, X-Filename, X-Pin\r\n");
+            sb.append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n");
+        }
         sb.append("Connection: close\r\n\r\n");
         out.write(sb.toString().getBytes(StandardCharsets.ISO_8859_1));
         if (body.length > 0) {
@@ -1046,6 +1239,11 @@ public class WebConnectServer {
                 + "</script></body></html>";
     }
 
+    private static String optStringOrEmpty(JSONObject json, String key) {
+        if (json == null || json.isNull(key)) return "";
+        return json.optString(key, "");
+    }
+
     private void handleSendToTv(
             InetAddress remoteAddr,
             BufferedInputStream in,
@@ -1057,12 +1255,22 @@ public class WebConnectServer {
             sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"LAN requests only\"}");
             return;
         }
-        long len = parseContentLength(headers.get("content-length"));
-        if (len <= 0 || len > 64 * 1024) {
-            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid JSON payload size\"}");
+        String ct = headers.get("content-type");
+        if (ct == null || !ct.toLowerCase(Locale.US).startsWith("application/json")) {
+            sendJson(out, 415, "Unsupported Media Type", "{\"ok\":false,\"error\":\"Content-Type must be application/json\"}");
             return;
         }
-        byte[] body = readExactBytes(in, len, 64 * 1024);
+        byte[] body;
+        try {
+            body = readHttpBody(in, headers, MAX_JSON_BODY_BYTES);
+        } catch (IllegalArgumentException e) {
+            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Invalid JSON payload size\"}");
+            return;
+        } catch (IOException e) {
+            sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"Incomplete request body\"}");
+            return;
+        }
+
         JSONObject json;
         try {
             json = new JSONObject(new String(body, StandardCharsets.UTF_8));
@@ -1071,25 +1279,38 @@ public class WebConnectServer {
             return;
         }
 
+        String remoteKey = remoteIpKey(remoteAddr);
+        long retrySec = pinLockoutRetrySeconds(remoteKey);
+        if (retrySec > 0) {
+            sendTooManyPinAttempts(out, retrySec);
+            return;
+        }
+
         String candidatePin = headers.get("x-pin");
         if (candidatePin == null || candidatePin.trim().isEmpty()) {
-            candidatePin = json.optString("pin", "");
+            candidatePin = optStringOrEmpty(json, "pin");
         }
         if (candidatePin == null || candidatePin.trim().isEmpty()) {
             candidatePin = queryParams.get("pin");
         }
         if (!verifyPin(candidatePin)) {
-            sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"Invalid or missing pairing PIN\"}");
+            long backoff = recordPinFailure(remoteKey);
+            if (backoff > 0) {
+                sendTooManyPinAttempts(out, backoff);
+            } else {
+                sendJson(out, 403, "Forbidden", "{\"ok\":false,\"error\":\"Invalid or missing pairing PIN\"}");
+            }
             return;
         }
+        clearPinFailures(remoteKey);
 
-        String url = json.optString("url", "").trim();
+        String url = optStringOrEmpty(json, "url").trim();
         if (!isValidHttpUrl(url)) {
             sendJson(out, 400, "Bad Request", "{\"ok\":false,\"error\":\"URL must be a valid http:// or https:// address\"}");
             return;
         }
 
-        String requestedType = json.optString("type", "auto").trim().toLowerCase(Locale.US);
+        String requestedType = optStringOrEmpty(json, "type").trim().toLowerCase(Locale.US);
         if (requestedType.isEmpty()) requestedType = "auto";
         if (!"auto".equals(requestedType)
                 && !"video".equals(requestedType)
@@ -1101,7 +1322,7 @@ public class WebConnectServer {
         }
 
         String resolvedType = "auto".equals(requestedType) ? classifySendUrl(url) : requestedType;
-        String rawTitle = json.optString("title", "").trim();
+        String rawTitle = optStringOrEmpty(json, "title").trim();
         String title = deriveTitleFromUrl(url, rawTitle);
         String id = "stv-" + Long.toHexString(System.currentTimeMillis()) + "-" + Long.toHexString(System.nanoTime() & 0xffffL);
 
@@ -1123,17 +1344,23 @@ public class WebConnectServer {
 
     static boolean isValidHttpUrl(String rawUrl) {
         if (rawUrl == null || rawUrl.isEmpty() || rawUrl.length() > 4096) return false;
+        for (int i = 0; i < rawUrl.length(); i++) {
+            char c = rawUrl.charAt(i);
+            if (c <= 0x20 || c == 0x7f) return false;
+        }
         try {
-            URL u = new URL(rawUrl);
-            String proto = u.getProtocol().toLowerCase(Locale.US);
-            String host = u.getHost();
-            return ("http".equals(proto) || "https".equals(proto)) && host != null && !host.isEmpty();
+            URI uri = new URI(rawUrl);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || host.isEmpty()) return false;
+            String proto = scheme.toLowerCase(Locale.US);
+            return "http".equals(proto) || "https".equals(proto);
         } catch (Exception e) {
             return false;
         }
     }
 
-    static String classifySendUrl(String rawUrl) {
+    static String extractUrlExtension(String rawUrl) {
         String path = rawUrl;
         try {
             path = new URL(rawUrl).getPath();
@@ -1143,14 +1370,21 @@ public class WebConnectServer {
             int h = path.indexOf('#');
             if (h >= 0) path = path.substring(0, h);
         }
+        if (path == null || path.isEmpty()) return "";
         try {
             path = URLDecoder.decode(path, "UTF-8");
         } catch (Exception ignored) {
         }
-        String lower = path.toLowerCase(Locale.US);
-        int dot = lower.lastIndexOf('.');
-        if (dot < 0 || dot == lower.length() - 1) return "download";
-        String ext = lower.substring(dot + 1);
+        int slash = path.lastIndexOf('/');
+        String last = slash >= 0 ? path.substring(slash + 1) : path;
+        int dot = last.lastIndexOf('.');
+        if (dot <= 0 || dot == last.length() - 1) return "";
+        return last.substring(dot + 1).toLowerCase(Locale.US);
+    }
+
+    static String classifySendUrl(String rawUrl) {
+        String ext = extractUrlExtension(rawUrl);
+        if (ext.isEmpty()) return "download";
         if ("mp4".equals(ext) || "mkv".equals(ext) || "m3u8".equals(ext) || "mpd".equals(ext)
                 || "webm".equals(ext) || "mov".equals(ext) || "avi".equals(ext)
                 || "m4v".equals(ext) || "ts".equals(ext) || "flv".equals(ext) || "wmv".equals(ext)) {
@@ -1159,6 +1393,32 @@ public class WebConnectServer {
         if ("pdf".equals(ext)) return "pdf";
         if ("apk".equals(ext) || "apks".equals(ext) || "xapk".equals(ext)) return "apk";
         return "download";
+    }
+
+    static String resolveDownloadFilename(String urlStr, String title, String resolvedType) {
+        String urlExt = extractUrlExtension(urlStr);
+        String candidate = sanitizeFilename(title, false);
+        if (candidate.isEmpty()) {
+            candidate = sanitizeFilename(deriveTitleFromUrl(urlStr, ""), false);
+        }
+        while (candidate.startsWith(".")) {
+            candidate = candidate.substring(1).trim();
+        }
+        if (candidate.isEmpty()) {
+            candidate = "sent-" + System.currentTimeMillis();
+        }
+        int dot = candidate.lastIndexOf('.');
+        boolean hasExt = dot > 0 && dot < candidate.length() - 1 && (candidate.length() - dot <= 10);
+        String lower = candidate.toLowerCase(Locale.US);
+
+        if ("pdf".equals(resolvedType)) {
+            if (!lower.endsWith(".pdf")) candidate += ".pdf";
+        } else if ("apk".equals(resolvedType)) {
+            if (!lower.matches(".*\\.(apk|apks|xapk)$")) candidate += ".apk";
+        } else if (!hasExt && !urlExt.isEmpty() && urlExt.length() <= 8) {
+            candidate += "." + urlExt;
+        }
+        return candidate;
     }
 
     static String deriveTitleFromUrl(String rawUrl, String explicitTitle) {

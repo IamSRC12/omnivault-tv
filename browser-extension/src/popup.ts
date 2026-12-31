@@ -34,6 +34,7 @@ const historyList = $("historyList");
 const clearHistoryBtn = $<HTMLButtonElement>("clearHistoryBtn");
 
 let state: ExtensionState = { tvs: [], activeTvId: null, history: [] };
+let pingSeq = 0;
 
 function getActiveTv(): TvDevice | null {
   return state.tvs.find((t) => t.id === state.activeTvId) ?? state.tvs[0] ?? null;
@@ -124,6 +125,7 @@ function renderTvs(): void {
       state.tvs = nextTvs;
       state.activeTvId = nextActive;
       await saveTvs(nextTvs, nextActive);
+      if (tvIdInput.value === tv.id) resetTvForm();
       renderTvs();
       void refreshPing();
     });
@@ -169,7 +171,7 @@ function renderHistory(): void {
     resendBtn.className = "mini-btn";
     resendBtn.textContent = "Resend";
     resendBtn.addEventListener("click", () => {
-      void performSend(item.url, item.type, item.title);
+      void performSend(item.url, item.type, item.title, true);
     });
 
     row.append(badge, copy, resendBtn);
@@ -178,6 +180,7 @@ function renderHistory(): void {
 }
 
 async function refreshPing(): Promise<void> {
+  const seq = ++pingSeq;
   const tv = getActiveTv();
   if (!tv) {
     setStatus("offline", "No TV configured", "Add your Fire TV / Android TV IP:8088 below");
@@ -185,15 +188,17 @@ async function refreshPing(): Promise<void> {
   }
   setStatus("checking", `Checking ${tv.nickname}…`, tv.address);
   const res = await pingTv(tv.address);
+  if (seq !== pingSeq) return; // Discard stale ping from previously selected TV
   if (res.ok) {
+    const missingPin = res.info.pinRequired && !tv.pin;
     const pinNote = res.info.pinRequired
       ? tv.pin
         ? "PIN set"
         : "PIN required!"
       : "Open LAN";
     setStatus(
-      "online",
-      `${res.info.device} · Online`,
+      missingPin ? "checking" : "online",
+      missingPin ? `${res.info.device} · PIN Needed` : `${res.info.device} · Online`,
       `v${res.info.version} · ${res.info.ip || tv.address} · ${pinNote}`,
     );
   } else {
@@ -201,7 +206,12 @@ async function refreshPing(): Promise<void> {
   }
 }
 
-async function performSend(rawUrl: string, sendType: SendToTvType, explicitTitle?: string): Promise<void> {
+async function performSend(
+  rawUrl: string,
+  sendType: SendToTvType,
+  explicitTitle?: string,
+  fromHistory = false,
+): Promise<void> {
   clearFeedback();
   const tv = getActiveTv();
   if (!tv) {
@@ -236,7 +246,7 @@ async function performSend(rawUrl: string, sendType: SendToTvType, explicitTitle
 
     if (res.ok) {
       showFeedback(`Sent as ${res.resolvedType.toUpperCase()} → ${tv.nickname}`, true);
-      if (rawUrl === urlInput.value) urlInput.value = "";
+      if (!fromHistory && rawUrl === urlInput.value) urlInput.value = "";
     } else {
       showFeedback(res.error || "Failed to send URL to TV.", false);
     }
@@ -279,13 +289,21 @@ tvForm.addEventListener("submit", async (e) => {
     showFeedback("Enter a valid TV address like 192.168.1.45:8088", false);
     return;
   }
-  const cleanAddr = normalized.replace(/^https?:\/\//i, "");
+  const cleanAddr = normalized.startsWith("https://")
+    ? normalized
+    : normalized.replace(/^http:\/\//i, "");
   const pin = tvPinInput.value.trim();
   if (pin && !isValidPin(pin)) {
     showFeedback("Pairing PIN must be exactly 4 digits (or leave blank).", false);
     return;
   }
-  const nickname = tvNicknameInput.value.trim() || `OmniVault TV (${cleanAddr.split(":")[0]})`;
+  let defaultHost = cleanAddr;
+  try {
+    defaultHost = new URL(normalized).hostname || cleanAddr;
+  } catch {
+    /* fallback to cleanAddr */
+  }
+  const nickname = tvNicknameInput.value.trim() || `OmniVault TV (${defaultHost})`;
   const existingId = tvIdInput.value.trim();
 
   let nextTvs: TvDevice[];

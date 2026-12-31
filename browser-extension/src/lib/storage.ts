@@ -34,11 +34,18 @@ export async function setActiveTv(activeTvId: string): Promise<void> {
   await chrome.storage.local.set({ [KEYS.activeTvId]: activeTvId });
 }
 
+let historyQueue: Promise<unknown> = Promise.resolve();
+
 export async function appendHistory(item: SentHistoryItem): Promise<SentHistoryItem[]> {
-  const state = await loadState();
-  const next = [item, ...state.history.filter((h) => !(h.url === item.url && h.type === item.type && h.tvId === item.tvId))].slice(0, MAX_HISTORY);
-  await chrome.storage.local.set({ [KEYS.history]: next });
-  return next;
+  const run = async (): Promise<SentHistoryItem[]> => {
+    const state = await loadState();
+    const next = [item, ...state.history.filter((h) => !(h.url === item.url && h.type === item.type && h.tvId === item.tvId))].slice(0, MAX_HISTORY);
+    await chrome.storage.local.set({ [KEYS.history]: next });
+    return next;
+  };
+  const nextPromise = historyQueue.then(run, run);
+  historyQueue = nextPromise.catch(() => {});
+  return nextPromise;
 }
 
 export async function clearHistory(): Promise<void> {

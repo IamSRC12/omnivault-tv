@@ -23,7 +23,11 @@ public class OmniFileProvider extends ContentProvider {
     public static final String AUTHORITY = "app.omnivault.tv.files";
 
     public static Uri uriForFile(File file) {
-        return Uri.parse("content://" + AUTHORITY + "/root" + file.getAbsolutePath());
+        return new Uri.Builder()
+                .scheme("content")
+                .authority(AUTHORITY)
+                .path("/root" + file.getAbsolutePath())
+                .build();
     }
 
     private File resolveFile(Uri uri) throws FileNotFoundException {
@@ -38,10 +42,12 @@ public class OmniFileProvider extends ContentProvider {
             String canon = file.getCanonicalPath();
             String extRoot = Environment.getExternalStorageDirectory().getCanonicalPath();
             String appFiles = getContext() != null ? getContext().getFilesDir().getCanonicalPath() : "";
+            String appCache = getContext() != null ? getContext().getCacheDir().getCanonicalPath() : "";
             String appExt = (getContext() != null && getContext().getExternalFilesDir(null) != null)
                     ? getContext().getExternalFilesDir(null).getCanonicalPath() : "";
             boolean allowed = canon.startsWith(extRoot)
                     || (!appFiles.isEmpty() && canon.startsWith(appFiles))
+                    || (!appCache.isEmpty() && canon.startsWith(appCache))
                     || (!appExt.isEmpty() && canon.startsWith(appExt))
                     || canon.startsWith("/storage/");
             if (!allowed) {

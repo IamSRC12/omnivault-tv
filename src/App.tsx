@@ -22,6 +22,7 @@ import {
   syncLanPinToNative,
   upsertSendToTvItem,
   validateSendPayload,
+  type ResolvedSendType,
 } from "@/lib/sendToTv";
 import { cssVars, theme } from "@/lib/theme";
 import { getPermissions, isNativeRuntime, requestNativePermissions } from "@/lib/native";
@@ -148,9 +149,19 @@ export default function App() {
   const t = theme.use();
   const { tab, navSwitch, nonce } = ui.use();
   const [locked, setLocked] = useState(!!theme.get().appPin);
+  const lockedRef = useRef(locked);
+  lockedRef.current = locked;
   const [dragging, setDragging] = useState(false);
   const [visitedFiles, setVisitedFiles] = useState(tab === "Files");
   const hidden = useRef(0);
+
+  useEffect(() => {
+    try {
+      window.OmniVaultNative?.setAppLocked?.(locked);
+    } catch {
+      /* ignore */
+    }
+  }, [locked]);
 
   useEffect(() => {
     if (tab === "Files" && !visitedFiles) setVisitedFiles(true);
@@ -399,21 +410,26 @@ export default function App() {
           return;
         }
         const id = typeof parsed.id === "string" && parsed.id ? parsed.id : `stv-${Date.now()}`;
-        const { url, type, resolvedType, title } = checked.value;
+        const { url, type, title } = checked.value;
+        const nativeResolved = parsed.resolvedType;
+        const resolvedType: ResolvedSendType =
+          nativeResolved === "video" || nativeResolved === "pdf" || nativeResolved === "apk" || nativeResolved === "download"
+            ? nativeResolved
+            : checked.value.resolvedType;
         const safeName = title.replace(/[\\/:*?"<>|]/g, "_");
         let fileId: string | undefined;
         let status: "arrived" | "downloading" | "ready" | "playing" = "arrived";
 
         if (resolvedType === "video") {
-          const mediaName = /\.(mp4|mkv|m3u8|mpd|webm|mov|avi|m4v|ts)$/i.test(safeName) ? safeName : `${safeName}.mp4`;
-          fileId = add("downloads", {
-            name: mediaName,
-            size: 0,
-            mtime: Date.now(),
-            url,
-            note: "Beamed via Send to TV",
-          });
-          if (type === "video") {
+          if (type === "video" && !lockedRef.current) {
+            const mediaName = /\.(mp4|mkv|m3u8|mpd|webm|mov|avi|m4v|ts|flv|wmv)$/i.test(safeName) ? safeName : `${safeName}.mp4`;
+            fileId = add("downloads", {
+              name: mediaName,
+              size: 0,
+              mtime: Date.now(),
+              url,
+              note: "Beamed via Send to TV",
+            });
             playVideo(fileId);
             status = "playing";
           }
@@ -430,7 +446,7 @@ export default function App() {
           status,
           downloadedBytes: 0,
           totalBytes: 0,
-          fileId,
+          ...(fileId ? { fileId } : {}),
           createdAt: Date.now(),
         });
         window.dispatchEvent(new CustomEvent("omnivault-send-to-tv", { detail: { id, url, type, resolvedType, title, fileId } }));
@@ -451,23 +467,25 @@ export default function App() {
         if (!data.id) return;
         let fileId: string | undefined;
         if (data.status === "ready" && data.path) {
-          const existing = findOrCreateNativeNode(
-            data.path,
-            data.path.split(/[\\/]/).pop() || "download",
-            data.downloadedBytes || 0,
-            Date.now(),
-            "downloads",
-          );
-          fileId = existing;
-          void loadNativeDirAsync("downloads");
+          const isCachePdf = /[\\/]send-to-tv-pdfs[\\/]/i.test(data.path);
+          if (!isCachePdf) {
+            fileId = findOrCreateNativeNode(
+              data.path,
+              data.path.split(/[\\/]/).pop() || "download",
+              data.downloadedBytes || 0,
+              Date.now(),
+              "downloads",
+            );
+            void loadNativeDirAsync("downloads");
+          }
         }
         patchSendToTvItem(data.id, {
           status: data.status || "downloading",
           downloadedBytes: data.downloadedBytes ?? 0,
           totalBytes: data.totalBytes ?? 0,
-          path: data.path,
-          fileId,
-          error: data.error,
+          ...(data.path ? { path: data.path } : {}),
+          ...(fileId ? { fileId } : {}),
+          ...(data.error ? { error: data.error } : {}),
           createdAt: Date.now(),
         });
       } catch {
